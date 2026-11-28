@@ -2118,6 +2118,36 @@ static void runAllTests(const bool runDangerous) {
                             QStringLiteral("ceiling warnings: %1").arg(ceilingWarnings));
             }
 
+            // The one-shot property is per engine, not per process: a second
+            // engine created in the same process must warn again when its own
+            // tables hit the ceiling. The first implementation used a
+            // process-global latch, which went silent for every engine after
+            // the first one - the serial stress runs fail exactly there; this
+            // pins the same thing in a single run.
+            {
+                int firstEngine = 0;
+                {
+                    QQuickJSEngine e1;
+                    e1.installExtensions(QQuickJSEngine::ConsoleExtension);
+                    MessageCaptureGuard guard;
+                    e1.evaluate(QStringLiteral("for (let i = 0; i < 1200; ++i) console.count('a' + i);"));
+                    for (const QString& m : g_capturedMessages)
+                        if (m.contains(QLatin1String("label tables are capped"))) ++firstEngine;
+                }
+                int secondEngine = 0;
+                {
+                    QQuickJSEngine e2;
+                    e2.installExtensions(QQuickJSEngine::ConsoleExtension);
+                    MessageCaptureGuard guard;
+                    e2.evaluate(QStringLiteral("for (let i = 0; i < 1200; ++i) console.count('b' + i);"));
+                    for (const QString& m : g_capturedMessages)
+                        if (m.contains(QLatin1String("label tables are capped"))) ++secondEngine;
+                }
+                TEST_RESULT("Console: label cap warning re-arms for a second engine (per-engine latch)",
+                            firstEngine == 1 && secondEngine == 1,
+                            QStringLiteral("engines warned: %1, %2").arg(firstEngine).arg(secondEngine));
+            }
+
             // A primitive this follows JS call semantics in both engines (a
             // sloppy callee boxes it); callWithInstance() binds the global
             // object for non-object instances (QJSEngine semantics).
@@ -2816,11 +2846,18 @@ static void runAllTests(const bool runDangerous) {
             // expired, a C++-driven accessor entry (a getter through
             // property()) must start a FRESH quota, not inherit the dead
             // one. No evaluate() may run between the sleep and the read.
+            // The getter only has to outlive several interrupt polls (one
+            // every kStepPollInterval = 10000 steps), not the quota: with
+            // a fully sanitizer-instrumented vendor the interpreter runs
+            // several times slower, and a 1e6-iteration loop overflowed
+            // the fresh 150 ms quota there - failing this test for the
+            // wrong reason (a legitimate interrupt, not a stale one).
+            // 1e5 iterations keep a wide margin in every configuration.
             {
                 QQuickJSEngine tEng;
                 tEng.setExecutionTimeoutMs(150);
                 QQuickJSValue getterObj = tEng.evaluate(QStringLiteral(
-                    "({ get slow() { var s = 0; for (var i = 0; i < 1000000; ++i) s += i; return s; } })"));
+                    "({ get slow() { var s = 0; for (var i = 0; i < 100000; ++i) s += i; return s; } })"));
                 QThread::msleep(400);   // the old deadline is long past
                 QQuickJSValue v = getterObj.property(QStringLiteral("slow"));
                 TEST_RESULT("Limit: stale deadline does not kill a fresh accessor entry",
@@ -5086,6 +5123,300 @@ static void runAllTests(const bool runDangerous) {
             auto cwdGuard = qScopeGuard([oldCwd]() { QDir::setCurrent(oldCwd); });
             importParity("Module: relative fileName against CWD",
                          QStringLiteral("counter.mjs"), "n");
+        }
+    }
+
+    // 21b. Error translator r16: the expanded table against the live engine.
+    // Every script case is a repro from the reachable-format selection: the
+    // snippet must make the engine throw its real message, and
+    // translateJsError() must return it with the body translated (the class
+    // prefix stays; the vendored engine is pinned, so bodies with substituted
+    // values are compared exactly). Module-only syntax goes through
+    // importModule(). The "direct" cases are messages that only surface as
+    // async rejections or through parser paths the harness cannot steer, so
+    // the engine's known message text is fed to the translator directly.
+    {
+        struct TrCase { const char* label; const char* code; const char* ru; };
+        const TrCase scriptCases[] = {
+            // -- probe-confirmed runtime --
+            { "'for await' loop should be used with 'of'", "async function f(){ for await (x in []){} }", "цикл 'for await' должен использоваться с 'of'" },
+            { "'for of' expression cannot start with 'async'", "for (async of []);", "выражение 'for of' не может начинаться с 'async'" },
+            { "'Immutable prototype object' (ng wording)", "Object.setPrototypeOf(Object.prototype,{})", "объект 'Object.prototype' с неизменяемым прототипом: прототип не может быть установлен" },
+            { "'this' can be initialized only once", "class A extends Object{ constructor(){ super(); super(); } }; new A()", "'this' может быть инициализирован только один раз" },
+            { ".size is not a legal size", "new Set([1]).isDisjointFrom({size:-1})", ".size не является допустимым размером" },
+            { ".size is undefined", "new Set([1]).isDisjointFrom({})", ".size не определён" },
+            { "\"use strict\" with default parameter", "function f(a=1){'use strict'}", "'use strict' не разрешён в функции с параметром по умолчанию или деструктурирующим параметром" },
+            { "abstract class not constructable", "new Iterator()", "абстрактный класс не является конструируемым" },
+            { "Array loo long (ng typo, kept as emitted)", "Array.prototype.push.call({length:9007199254740992}, 1)", "слишком длинный массив" },
+            { "ArrayBuffer is immutable", "new ArrayBuffer(8,{maxByteLength:16}).transferToImmutable().resize(8)", "ArrayBuffer неизменяем" },
+            { "bad normalization form", "'x'.normalize('NFKX')", "неверная форма нормализации" },
+            { "BigInt are forbidden in JSON.stringify", "JSON.stringify(1n)", "BigInt запрещён в JSON.stringify" },
+            { "cannot be called (abstract %TypedArray%)", "Object.getPrototypeOf(Uint8Array)()", "не может быть вызван" },
+            { "cannot block in this thread", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,0)", "блокировка невозможна в этом потоке" },
+            { "cannot convert BigInt to number", "Math.max(1n)", "не удалось преобразовать BigInt к числу" },
+            { "cannot convert NaN or Infinity to BigInt", "BigInt(NaN)", "не удалось преобразовать NaN или Infinity к BigInt" },
+            { "cannot convert symbol to number", "+Symbol()", "не удалось преобразовать symbol к числу" },
+            { "cannot convert symbol to string", "var s = `${Symbol()}`", "не удалось преобразовать symbol к строке" },
+            { "cannot convert to BigInt: not an integer", "BigInt(1.5)", "не удалось преобразовать к BigInt: значение не является целым числом" },
+            { "Cannot prevent extensions", "Object.preventExtensions(new Proxy({},{preventExtensions(){return false}}))", "Невозможно запретить расширения" },
+            { "could not delete property", "(function(){'use strict'; delete Object.prototype})()", "не удалось удалить свойство" },
+            { "Date value is NaN", "new Date(NaN).toISOString()", "значение даты - NaN" },
+            { "derived class constructor must return an object or undefined", "class C extends Object{ constructor(){ super(); return 1 } }; new C()", "конструктор производного класса должен возвращать объект или undefined" },
+            { "DisposableStack has been disposed", "var d=new DisposableStack(); d.dispose(); d.defer(function(){})", "DisposableStack уже освобождён" },
+            { "dispose method is not a function", "function f(){ using x = { [Symbol.dispose]: 1 } } f()", "метод dispose не является функцией" },
+            { "empty array", "[].reduce(function(a,b){return a})", "пустой массив" },
+            { "empty iterator", "[].values().reduce(function(a,b){return a})", "пустой итератор" },
+            { "expected string", "Uint8Array.fromBase64(5)", "ожидается строка" },
+            { "expected string for alphabet", "Uint8Array.fromBase64('x',{alphabet:5})", "ожидается строка для alphabet" },
+            { "expected string for lastChunkHandling", "Uint8Array.fromBase64('x',{lastChunkHandling:5})", "ожидается строка для lastChunkHandling" },
+            { "expecting '{' after \\p", "new RegExp(\"\\\\p\",\"u\")", "ожидается '{' после \\p" },
+            { "expecting '{' after \\q", "new RegExp(\"[\\\\q a]\",\"v\")", "ожидается '{' после \\q" },
+            { "held value cannot be the target", "var fr=new FinalizationRegistry(function(){}); var t={}; fr.register(t,t)", "удерживаемое значение не может быть целью" },
+            { "integer TypedArray expected", "Atomics.store(new Float64Array(4),0,1)", "ожидается целочисленный TypedArray" },
+            { "invalid alphabet", "Uint8Array.fromBase64('x',{alphabet:'zz'})", "неверный алфавит" },
+            { "invalid array buffer length", "var b=new ArrayBuffer(8,{maxByteLength:16}); b.resize(20)", "недопустимая длина ArrayBuffer" },
+            { "invalid array buffer max length", "new ArrayBuffer(8,{maxByteLength:-1})", "недопустимая максимальная длина ArrayBuffer" },
+            { "invalid array index", "BigInt.asUintN(-1,1n)", "недопустимый индекс массива" },
+            { "invalid array index: N (param)", "['a'].with(1.5)", "недопустимый индекс массива: 1" },
+            { "invalid brand on object", "class F{ #m(){} m2(o){ o.#m() } }; new F().m2({})", "недопустимый brand на объекте" },
+            { "invalid byteLength", "new DataView(new ArrayBuffer(8),4,9)", "недопустимый byteLength" },
+            { "invalid byteOffset", "new DataView(new ArrayBuffer(8),9)", "недопустимый byteOffset" },
+            { "invalid class range", "new RegExp(\"[z-a]\")", "недопустимый диапазон класса" },
+            { "invalid hint", "Date.prototype[Symbol.toPrimitive].call(new Date,'x')", "недопустимый hint" },
+            { "invalid lastChunkHandling option", "Uint8Array.fromBase64('x',{lastChunkHandling:'zz'})", "недопустимая опция lastChunkHandling" },
+            { "invalid length", "new Uint8Array(new ArrayBuffer(8),4,9)", "недопустимая длина" },
+            { "invalid number of arguments for getter or setter", "({get x(a){}})", "недопустимое число аргументов для геттера или сеттера" },
+            { "invalid number of digits", "(1).toFixed(101)", "недопустимое число цифр" },
+            { "invalid offset", "new Uint8Array(new ArrayBuffer(8),9)", "недопустимое смещение" },
+            { "invalid property access", "(()=>0).caller", "недопустимый доступ к свойству" },
+            { "Invalid property descriptor (accessors + value)", "Object.defineProperty({},'x',{get(){},value:1})", "Недопустимый дескриптор свойства. Нельзя одновременно указать аксессоры и значение или атрибут writable" },
+            { "invalid rawJSON string", "JSON.rawJSON('x')", "недопустимая строка rawJSON" },
+            { "invalid target", "new WeakRef(1)", "недопустимая цель" },
+            { "invalid unregister token", "var fr=new FinalizationRegistry(function(){}); fr.unregister(1)", "недопустимый токен отмены регистрации" },
+            { "invalid value used as WeakMap key (set)", "new WeakMap().set(1,2)", "недопустимое значение использовано как ключ WeakMap" },
+            { "invalid value used as WeakMap key (getOrInsert)", "new WeakMap().getOrInsert(1,2)", "недопустимое значение использовано как ключ WeakMap" },
+            { "invalid variable name in strict mode", "function f(){ 'use strict'; var eval = 1 }", "недопустимое имя переменной в строгом режиме" },
+            { "Iterator.from called on non-object", "Iterator.from(1)", "Iterator.from вызван не на объекте" },
+            { "not a BigInt", "BigInt.prototype.toString.call(1)", "не является BigInt" },
+            { "not a boolean", "Boolean.prototype.toString.call(1)", "не является boolean" },
+            { "not a Date object", "Date.prototype.getTime.call({})", "не является объектом Date" },
+            { "not a number", "Number.prototype.toFixed.call({})", "не является числом" },
+            { "not a object (ng typo)", "var f=function(){}; f.apply(null,42)", "не является объектом" },
+            { "not a SharedArrayBuffer TypedArray", "Atomics.wait(new Int32Array(4),0,0,0)", "не является TypedArray на SharedArrayBuffer" },
+            { "not a string", "String.prototype.valueOf.call(1)", "не является строкой" },
+            { "not a symbol", "Symbol.prototype.toString.call(1)", "не является symbol" },
+            { "not a TypedArray", "Object.getPrototypeOf(Uint8Array).prototype.fill.call({})", "не является TypedArray" },
+            { "not a Uint8Array", "Uint8Array.prototype.setFromBase64.call({})", "не является Uint8Array" },
+            { "null or undefined are forbidden", "String.prototype.trim.call(null)", "null и undefined запрещены" },
+            { "object needs toISOString method (ng wording)", "Date.prototype.toJSON.call({})", "объекту требуется метод toISOString" },
+            { "out of bound", "new DataView(new ArrayBuffer(1)).getUint8(2)", "выход за границы" },
+            { "out-of-bound access", "Atomics.add(new Uint8Array(new SharedArrayBuffer(4)),8,1)", "доступ за пределами границ" },
+            { "parent class must be constructor (ng wording)", "class B extends 1{}", "родительский класс должен быть конструктором" },
+            { "private class field '#x' does not exist (param)", "class A{#x=1; static m(o){return o.#x}}; A.m({})", "приватное поле класса '#x' не существует" },
+            { "private class field forbidden after super", "class A{#x=1; m(){ return super.#x } }", "приватное поле класса запрещено после super" },
+            { "undefined private field '#x' (param, compile-time scope)", "function f(o){ return o.#x }", "приватное поле класса '#x' не определено" },
+            { "Property description must be an object", "Object.defineProperty({},'x',1)", "описание свойства должно быть объектом" },
+            { "RegExp exec method must return an object or null", "var r=/x/; r.exec=()=>5; 'x'.replace(r,'y')", "метод exec регулярного выражения должен возвращать объект или null" },
+            { "regexp not supported", "\"x\".includes(/x/)", "регулярное выражение не поддерживается" },
+            { "resolving function already set", "class P extends Promise{constructor(f){super(f); f(1,2);}}; Promise.all.call(P,[1])", "разрешающая функция уже установлена" },
+            { "string too long", "'ab'.repeat(2**29)", "слишком длинная строка" },
+            { "too many captures", "new RegExp(\"(\".repeat(256)+\"a\"+\")\".repeat(256))", "слишком много групп захвата" },
+            { "too many parameters in function definition (param)", "eval(\"function f(\" + \"a,\".repeat(70000) + \"){}\")", "слишком много параметров в определении функции (допустимо не более 65534)" },
+            { "too many variables declared (param)", "eval(\"(function(){var \" + Array.from({length:70000},function(_,i){return 'v'+i}).join(',') + \"})\")", "слишком много объявленных переменных (допустимо не более 65534)" },
+            { "toPrimitive (bare message)", "var o={}; o[Symbol.toPrimitive]=function(){return {}}; o+1", "не удалось преобразовать к примитиву" },
+            { "unexpected end", "new RegExp(\"[abc\")", "неожиданный конец" },
+            { "unknown unicode property name", "new RegExp(\"\\\\p{Foo}\",\"u\")", "неизвестное имя свойства unicode" },
+            { "unsupported reference to 'super'", "class E{ m(){ delete super.x } }; new E().m()", "неподдерживаемая ссылка на 'super'" },
+            { "using declaration is not allowed at the top level of a script", "using x = 1;", "объявление using не разрешено на верхнем уровне скрипта" },
+            { "using declaration is not allowed in this context", "switch(1){case 1: using x = null;}", "объявление using не разрешено в этом контексте" },
+            { "using declaration not allowed in for-in", "for (using x in {}){}", "объявление using не разрешено в for-in" },
+            { "value has no property", "undefined[0]++", "значение не имеет свойств" },
+            { "value is not disposable", "function f(){ using x = {} } f()", "значение не является освобождаемым" },
+            { "chunkSize is not an integral number (param)", "[].values().chunks(1.5)", "chunkSize не является целым числом" },
+            { "%s object expected (param, DataView)", "DataView.prototype.getUint8.call({})", "ожидается объект DataView" },
+            { "chunkSize out of range (param)", "[].values().chunks(0)", "chunkSize вне допустимого диапазона" },
+            { "String contains an invalid character (DOMException body)", "btoa('\\u0100')", "Строка содержит недопустимый символ" },
+            { "The string to be decoded is not correctly encoded (DOMException body)", "atob('!!')", "Декодируемая строка закодирована некорректно" },
+            { "growable SharedArrayBuffer requires SAB allocator hooks", "new SharedArrayBuffer(8,{maxByteLength:16})", "растущему SharedArrayBuffer требуются хуки аллокатора SAB" },
+            // -- probe-confirmed proxy invariants --
+            { "proxy: cannot set property", "'use strict'; (new Proxy({},{set(){return false}})).x=1", "proxy: не удалось установить свойство" },
+            { "proxy: inconsistent deleteProperty", "var t={}; Object.defineProperty(t,'x',{value:1,configurable:false}); var p=new Proxy(t,{deleteProperty(){return true}}); delete p.x", "proxy: несогласованный deleteProperty" },
+            { "proxy: inconsistent getOwnPropertyDescriptor", "Object.getOwnPropertyDescriptor(new Proxy({},{getOwnPropertyDescriptor(){return 5}}),'x')", "proxy: несогласованный getOwnPropertyDescriptor" },
+            { "proxy: inconsistent has", "var t={}; Object.defineProperty(t,'x',{value:1,configurable:false}); var p=new Proxy(t,{has(){return false}}); 'x' in p", "proxy: несогласованный has" },
+            { "proxy: inconsistent prototype", "Object.getPrototypeOf(new Proxy({}, {getPrototypeOf(){return 1}}))", "proxy: несогласованный prototype" },
+            { "proxy: properties must be strings or symbols", "Object.keys(new Proxy({},{ownKeys(){return [1]}}))", "proxy: свойства должны быть строками или symbol" },
+            { "proxy: property not present in target (ng wording)", "var t={}; Object.preventExtensions(t); var p=new Proxy(t,{ownKeys(){return ['a']}}); Object.keys(p)", "proxy: нерасширяемый proxy вернул свойство, отсутствующее в цели" },
+            // -- code-read reachable --
+            { "array buffer is not resizable", "var b=new ArrayBuffer(8); b.resize(4)", "ArrayBuffer не поддерживает изменение размера" },
+            { "ArrayBuffer is detached or resized", "var b=new ArrayBuffer(8,{maxByteLength:16}); var v=new Uint8Array(b,4); b.resize(2); new Uint8Array(4).set(v)", "ArrayBuffer отсоединён или изменён в размере" },
+            { "new ArrayBuffer is too small (species slice)", "class B extends ArrayBuffer{ static get [Symbol.species](){ return function(n){ return new ArrayBuffer(4) } } }; new B(8).slice(0)", "новый ArrayBuffer слишком мал" },
+            { "await using declaration is not allowed in this context", "async function f(){ switch(1){ case 1: await using x = null; } }", "объявление await using не разрешено в этом контексте" },
+            { "bad undersized option", "[].values().windows(2,{undersized:'x'})", "неверное значение опции undersized" },
+            { "bigint argument with unary +", "+1n", "аргумент bigint с унарным +" },
+            { "BigInt division by zero", "1n/0n", "деление BigInt на ноль" },
+            { "BigInt is too large", "2n ** 1048577n", "BigInt слишком велик" },
+            { "BigInt is too large to allocate", "eval(\"1\" + \"0\".repeat(400000) + \"n\")", "BigInt слишком велик для выделения памяти" },
+            { "BigInt negative exponent", "1n ** -1n", "отрицательная степень BigInt" },
+            { "BigInt operands are forbidden for >>>", "1n >>> 1", "операнды BigInt запрещены для >>>" },
+            { "cannot delete a private class field (parse time)", "class A{ #x=1; m(){ delete this.#x } }; new A().m()", "нельзя удалить приватное поле класса" },
+            { "proxy preventExtensions handler returned false (freeze of resizable TA)", "Object.freeze(new Uint8Array(new ArrayBuffer(8,{maxByteLength:16})))", "proxy: обработчик preventExtensions вернул false" },
+            { "Error.prototype.stack setter expects a string", "var e=new Error; e.stack=5", "сеттер Error.prototype.stack ожидает строку" },
+            { "Error.prototype.stack setter called on the home object", "Error.prototype.stack='x'", "сеттер Error.prototype.stack вызван на home-объекте" },
+            { "expected '}' after template expression", "var s = `a${b", "ожидается '}' после выражения в шаблоне" },
+            { "flags must be undefined", "var r=/x/; r.compile(/x/,'g')", "flags должно быть undefined" },
+            { "for await is only valid in asynchronous functions (static block)", "class C{ static{ for await (x of []){} } }", "for await допустим только в асинхронных функциях" },
+            { "invalid argument name in strict code", "function f(eval){'use strict'}", "недопустимое имя аргумента в строгом коде" },
+            { "invalid function name in strict code", "!function eval(){'use strict'}", "недопустимое имя функции в строгом коде" },
+            { "invalid first character of private name", "class A{ #1x }", "недопустимый первый символ приватного имени" },
+            { "expecting group name", "new RegExp(\"\\\\k\",\"u\")", "ожидается имя группы" },
+            { "group name not defined", "new RegExp(\"\\\\k<n>\",\"u\")", "имя группы не определено" },
+            { "invalid group", "new RegExp(\"(?q)\")", "недопустимая группа" },
+            { "invalid group name", "new RegExp(\"(?<1x>a)\")", "недопустимое имя группы" },
+            { "invalid modifiers", "new RegExp(\"(?i-i:a)\")", "недопустимые модификаторы" },
+            { "invalid repetition count", "new RegExp(\"a{2,1}\")", "недопустимое количество повторений" },
+            { "invalid decimal escape in regular expression", "new RegExp(\"\\\\01\",\"u\")", "недопустимый десятичный escape в регулярном выражении" },
+            { "invalid character in class in regular expression", "new RegExp(\"[|]\",\"v\")", "недопустимый символ в классе символов регулярного выражения" },
+            { "invalid class set operation in regular expression", "new RegExp(\"[~~]\",\"v\")", "недопустимая операция над классом в регулярном выражении" },
+            { "negated character class with strings (ng wording)", "new RegExp(\"[^\\\\q{ab}]\",\"v\")", "отрицательный символьный класс со строками в регулярном выражении" },
+            { "unexpected line terminator in regexp", "var x = /a\nb/;", "неожиданный перевод строки в регулярном выражении" },
+            { "unknown unicode general category", "new RegExp(\"\\\\p{gc=Foo}\",\"u\")", "неизвестная общая категория unicode" },
+            { "unknown unicode property value (oversized value)", "new RegExp(\"\\\\p{sc=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx}\",\"u\")", "неизвестное значение свойства unicode" },
+            { "unknown unicode script", "new RegExp(\"\\\\p{Script=Foo}\",\"u\")", "неизвестная письменность unicode" },
+            { "template literal cannot appear in an optional chain", "var a={b:function(){return 1}}; a?.b`x`", "шаблонная строка не может встречаться в опциональной цепочке" },
+            { "unparenthesized unary expression before '**'", "var a=1,b=2; -a ** b", "унарное выражение без скобок не может стоять в левой части '**'" },
+            { "'using' expected (await head in async for-of)", "async function f(){ for (await x of []){} }", "ожидается 'using'" },
+            { "must be positive", "[].values().includes(1,-1)", "должно быть положительным" },
+            { "not an integral number (iterator arg)", "[].values().includes(1,1.5)", "не является целым числом" },
+            { "parent prototype must be an object or null", "var f=function(){}; Object.defineProperty(f,'prototype',{value:1}); class C extends f{}", "прототип родителя должен быть объектом или null" },
+            { "operand 'prototype' property is not an object", "var f=function(){}; Object.defineProperty(f,'prototype',{value:1}); ({}) instanceof f", "свойство 'prototype' операнда не является объектом" },
+            { "TypedArray length is too small (species)", "function Sp(n){ return new Uint8Array(4) }; Uint8Array.from.call(Sp, [1,2,3,4,5,6,7,8])", "длина TypedArray слишком мала" },
+            { "meta expected", "import.m", "ожидается meta" },
+            { "Unexpected token '\\u%04x' in JSON (param)", "JSON.parse(\"\\u0080\")", "Неожиданный токен '\\u0080' в JSON" },
+            // -- host C++ API paths: strict-mode scripts surface the same
+            //    JS_PROP_THROW texts the wrapper's setProperty() hits --
+            { "non integer index in typed array", "Object.defineProperty(new Uint8Array(4),'1.5',{value:1})", "нецелочисленный индекс в типизированном массиве" },
+            { "negative index in typed array", "Object.defineProperty(new Uint8Array(4),'-1',{value:1})", "отрицательный индекс в типизированном массиве" },
+            { "out-of-bound index in typed array", "Object.defineProperty(new Uint8Array(4),'4294967296',{value:1})", "индекс вне границ в типизированном массиве" },
+            { "no setter for property", "(function(){'use strict'; var o={}; Object.defineProperty(o,'x',{get:function(){return 1}}); o.x=2})()", "нет сеттера для свойства" },
+            { "not configurable (length shrink)", "(function(){'use strict'; var a=[1,2,3]; Object.defineProperty(a,'2',{value:3,configurable:false}); a.length=1})()", "не настраивается" },
+            // -- empty quoted values: the parser prints the raw source slice
+            //    (empty at an expression-position EOF) and property keys are
+            //    atoms ('' is a legal key) --
+            { "unexpected token in expression (empty EOF slice)", "var x =", "неожиданный токен в выражении: ''" },
+            { "cannot read property '' of null (empty atom)", "null['']", "Невозможно прочитать свойство '' из null" },
+            { "cannot set property '' of null (empty atom)", "(function(){'use strict'; null[''] = 1})()", "Невозможно установить свойство '' для null" },
+            { "'' is read-only (empty atom)", "var o={}; Object.defineProperty(o,'',{value:1}); (function(){'use strict'; o['']=2})()", "'' - только для чтения" },
+        };
+        for (const TrCase& c : scriptCases) {
+            QQuickJSEngine qEng;
+            const QQuickJSValue v = qEng.evaluate(QString::fromUtf8(c.code));
+            const QString msg = v.isError() ? v.toString() : QString();
+            const QString tr = translateJsError(msg);
+            TEST_RESULT(QString::fromUtf8("Translate r16: %1").arg(QString::fromUtf8(c.label)),
+                        v.isError() && tr != msg && tr.endsWith(QString::fromUtf8(c.ru)),
+                        QStringLiteral("msg='%1' -> '%2'").arg(msg, tr));
+        }
+
+        // Dynamic import() validates its options inside the queued job: the
+        // TypeError rejects the returned promise, the microtask drain at the
+        // entry-scope end runs the catch handler, and a second evaluate()
+        // reads the collected message.
+        const TrCase importCases[] = {
+            { "options must be an object (dynamic import)", "import(\"x\",42)", "options должно быть объектом" },
+            { "options.with must be an object (dynamic import)", "import(\"x\",{with:42})", "options.with должно быть объектом" },
+            { "module attribute values must be strings (dynamic import)", "import(\"x\",{with:{type:1}})", "значения атрибутов модуля должны быть строками" },
+        };
+        for (const TrCase& c : importCases) {
+            QQuickJSEngine qEng;
+            qEng.evaluate(QStringLiteral("globalThis.msg=''; %1.catch(function(e){ globalThis.msg = e.toString(); })")
+                              .arg(QString::fromUtf8(c.code)));
+            const QString msg = qEng.globalObject().property(QStringLiteral("msg")).toString();
+            const QString tr = translateJsError(msg);
+            TEST_RESULT(QString::fromUtf8("Translate r16: %1").arg(QString::fromUtf8(c.label)),
+                        !msg.isEmpty() && tr != msg && tr.endsWith(QString::fromUtf8(c.ru)),
+                        QStringLiteral("msg='%1' -> '%2'").arg(msg, tr));
+        }
+
+        // Module-only syntax: compiled through importModule(), the wrapper's
+        // module entry point (the probe used the same JS_EvalFunction path).
+        const TrCase moduleCases[] = {
+            { "identifier or string expected expected (ng typo)", "import {5} from 'x';", "ожидается идентификатор или строка" },
+            { "duplicate with key", "import 'x' with {type:'a', type:'a'};", "дублирующийся ключ в with" },
+            { "invalid export syntax", "export 5;", "недопустимый синтаксис экспорта" },
+            { "duplicate exported name '%s' (param)", "var a,b; export {a as x, b as x};", "дублирующееся имя экспорта 'x'" },
+            { "duplicate import binding", "import {a as b, c as b} from 'x';", "дублирующаяся привязка импорта" },
+            { "exported variable '%s' does not exist (param)", "export {a as 's'};", "экспортируемая переменная 'a' не существует" },
+            { "string export name only allowed with 'from' clause", "export {'s'};", "строковое имя экспорта разрешено только с предложением 'from'" },
+            { "illegal export name (lone surrogate)", "var a; export {a as '\\uD800'};", "недопустимое имя экспорта" },
+        };
+        {
+            QTemporaryDir trTmp;
+            int modIdx = 0;
+            for (const TrCase& c : moduleCases) {
+                const QString path = QDir(trTmp.path()).filePath(QStringLiteral("t%1.mjs").arg(modIdx++));
+                QFile f(path);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                    f.write(QString::fromUtf8(c.code).toUtf8());
+                f.close();
+                QQuickJSEngine qEng;
+                const QQuickJSValue v = qEng.importModule(path);
+                const QString msg = v.isError() ? v.toString() : QString();
+                const QString tr = translateJsError(msg);
+                TEST_RESULT(QString::fromUtf8("Translate r16 (module): %1").arg(QString::fromUtf8(c.label)),
+                            v.isError() && tr != msg && tr.endsWith(QString::fromUtf8(c.ru)),
+                            QStringLiteral("msg='%1' -> '%2'").arg(msg, tr));
+            }
+
+            // The module namespace refuses freeze/seal with its own message.
+            const QString nsPath = QDir(trTmp.path()).filePath(QStringLiteral("ns.mjs"));
+            QFile nf(nsPath);
+            if (nf.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                nf.write("export const x = 1;\n");
+            nf.close();
+            const char* nsOps[] = { "freeze", "seal" };
+            const char* nsRu[] = { "нельзя заморозить пространство имён модуля",
+                                   "нельзя запечатать пространство имён модуля" };
+            for (int i = 0; i < 2; ++i) {
+                QQuickJSEngine qEng;
+                qEng.setProperty("ns", qEng.importModule(nsPath));
+                const QQuickJSValue v = qEng.evaluate(
+                    QStringLiteral("Object.%1(ns)").arg(QString::fromLatin1(nsOps[i])));
+                const QString msg = v.isError() ? v.toString() : QString();
+                const QString tr = translateJsError(msg);
+                TEST_RESULT(QString::fromUtf8("Translate r16 (module): cannot %1 module namespace")
+                                .arg(QString::fromLatin1(nsOps[i])),
+                            v.isError() && tr != msg && tr.endsWith(QString::fromUtf8(nsRu[i])),
+                            QStringLiteral("msg='%1' -> '%2'").arg(msg, tr));
+            }
+        }
+
+        // Async-only / unsteerable paths: the engine's known message text is
+        // fed to the translator directly (full shape, class prefix included).
+        const TrCase directCases[] = {
+            { "not an AsyncGenerator object (async rejection)", "TypeError: not an AsyncGenerator object", "TypeError: не является объектом AsyncGenerator" },
+            { "promise self resolution (async rejection)", "TypeError: promise self resolution", "TypeError: промис не может разрешиться сам в себя" },
+            { "already running (iterator reentrancy guard)", "TypeError: already running", "TypeError: уже выполняется" },
+            { "cannot invoke a running iterator", "TypeError: cannot invoke a running iterator", "TypeError: нельзя вызвать работающий итератор" },
+            { "too many named groups", "SyntaxError: too many named groups", "SyntaxError: слишком много именованных групп" },
+            { "Unexpected token '\\x%02x' in JSON (param)", "SyntaxError: Unexpected token '\\x00' in JSON", "SyntaxError: Неожиданный токен '\\x00' в JSON" },
+            { "too many closure variables used (param)", "RangeError: too many closure variables used (only 65534 allowed)", "RangeError: использовано слишком много переменных замыкания (допустимо не более 65534)" },
+            { "export '%s' in module '%s' is ambiguous (param)", "SyntaxError: export 'x' in module 'm' is ambiguous", "SyntaxError: экспорт 'x' в модуле 'm' неоднозначен" },
+            { "private class field '%s' already exists (param)", "TypeError: private class field '#x' already exists", "TypeError: приватное поле класса '#x' уже существует" },
+            { "invalid byteOffset or byteLength", "RangeError: invalid byteOffset or byteLength", "RangeError: недопустимые byteOffset или byteLength" },
+            { "invalid import binding", "SyntaxError: invalid import binding", "SyntaxError: недопустимая привязка импорта" },
+            { "cannot create numeric index in typed array (C++ API path)", "TypeError: cannot create numeric index in typed array", "TypeError: нельзя создать числовой индекс в типизированном массиве" },
+            { "out-of-bound numeric index (C++ API path)", "TypeError: out-of-bound numeric index", "TypeError: числовой индекс вне границ" },
+            { "setter is forbidden (C++ API path)", "TypeError: setter is forbidden", "TypeError: сеттер запрещён" },
+            { "cannot freeze resizable typed array (C++ API path)", "TypeError: cannot freeze resizable typed array", "TypeError: нельзя заморозить типизированный массив с изменяемым размером" },
+            { "iterator does not have a throw method (async yield* path)", "TypeError: iterator does not have a throw method", "TypeError: итератор не имеет метода throw" },
+            { "malformed unicode char (unreachable from JS strings)", "SyntaxError: malformed unicode char", "SyntaxError: некорректный unicode-символ" },
+            { "unexpected token in expression: '' (empty slice, owner-reported)", "SyntaxError: unexpected token in expression: ''", "SyntaxError: неожиданный токен в выражении: ''" },
+        };
+        for (const TrCase& c : directCases) {
+            const QString tr = translateJsError(QString::fromUtf8(c.code));
+            TEST_RESULT(QString::fromUtf8("Translate r16 (direct): %1").arg(QString::fromUtf8(c.label)),
+                        tr == QString::fromUtf8(c.ru),
+                        QStringLiteral("msg='%1' -> '%2'").arg(QString::fromUtf8(c.code), tr));
         }
     }
 

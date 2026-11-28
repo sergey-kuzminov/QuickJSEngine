@@ -548,6 +548,11 @@ private:
     // information to C callbacks, unlike V4 which keys by script and line.
     QHash<QString, QElapsedTimer> m_consoleTimers;
     QHash<QString, int> m_consoleCounters;
+    // One-shot latch for the label-table ceiling warning, PER ENGINE and
+    // shared by both console tables (a process-global latch would swallow
+    // the warning for every engine after the first one, exactly like
+    // m_rejectionCapWarned below).
+    std::atomic<bool> m_consoleLabelCapWarned{false};
 
     // ES-module registry. File modules keyed by the canonical path: the
     // importModule() singleton cache, shared with the module loader callback

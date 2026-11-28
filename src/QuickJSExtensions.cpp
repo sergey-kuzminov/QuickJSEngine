@@ -34,7 +34,6 @@ namespace {
 // the order of the other engine caches (AtomNameCacheLimit etc.); a script
 // hitting it is almost certainly leaking labels on purpose.
 constexpr int kConsoleLabelLimit = 1024;
-std::atomic<bool> g_consoleLabelCapWarned{false};
 
 QQuickJSEngine* engineFromContext(JSContext* ctx) {
     return static_cast<QQuickJSEngine*>(JS_GetRuntimeOpaque(JS_GetRuntime(ctx)));
@@ -394,15 +393,18 @@ void QQuickJSEngine::installExtensions(QQuickJSEngine::Extensions extensions, co
                     // cannot accumulate; say so once instead of growing
                     // without bound - see kConsoleLabelLimit). The latch and
                     // the ceiling are SHARED with console.time() (Q5): both
-                    // tables grow on dynamic labels, and one once-per-process
-                    // warning covers both.
+                    // tables grow on dynamic labels, and one once-per-engine
+                    // warning covers both. The latch is ENGINE state, not a
+                    // process static: the tables themselves are per engine,
+                    // so a process-global latch would go silent for every
+                    // engine created after the first one.
                     const auto it = engine->m_consoleCounters.find(label);
                     int value = 1;
                     if (it != engine->m_consoleCounters.end()) {
                         value = ++it.value();
                     } else if (engine->m_consoleCounters.size() < kConsoleLabelLimit) {
                         engine->m_consoleCounters.insert(label, 1);
-                    } else if (!g_consoleLabelCapWarned.exchange(true)) {
+                    } else if (!warnOnce(engine->m_consoleLabelCapWarned)) {
                         qWarning("QQuickJSEngine: console.count()/console.time() label tables are capped"
                                  " (%d labels each) - new count labels are counted but not stored",
                                  kConsoleLabelLimit);
@@ -431,13 +433,13 @@ void QQuickJSEngine::installExtensions(QQuickJSEngine::Extensions extensions, co
                         const QString label = consoleArgToString(ctx, argv[0]);
                         // A repeated label replaces its timer (no growth);
                         // a new label past the ceiling is dropped with a
-                        // one-shot warning - the matching timeEnd() then
-                        // stays silent, like any label without a timer
-                        // (see kConsoleLabelLimit).
+                        // one-shot per-engine warning - the matching
+                        // timeEnd() then stays silent, like any label
+                        // without a timer (see kConsoleLabelLimit).
                         if (engine->m_consoleTimers.contains(label)
                                 || engine->m_consoleTimers.size() < kConsoleLabelLimit) {
                             engine->m_consoleTimers.insert(label, timer);
-                        } else if (!g_consoleLabelCapWarned.exchange(true)) {
+                        } else if (!warnOnce(engine->m_consoleLabelCapWarned)) {
                             // Shared latch with console.count() (Q5): the single
                             // warning names both tables.
                             qWarning("QQuickJSEngine: console.count()/console.time() label tables are capped"
