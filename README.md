@@ -27,7 +27,7 @@ The core is **quickjs-ng** (ng — next generation) — a fork of the original Q
 * **Lossy `toVariant()`:** in the default mode, JS-specific types (Map/Set/WeakMap/WeakSet/Promise/RegExp/DataView) and Symbols yield an *invalid* QVariant, where QJSEngine yields an empty `QVariantMap`, a `QRegularExpression` or a descriptive string. Use `toVariant(RetainJSObjects)` for a lossless `QVariant<QQuickJSValue>` wrap.
 * **ES modules:** `importModule()` / `registerModule()` follow QJSEngine semantics; where QJSEngine refuses, the ECMAScript specification wins — circular imports, `import.meta`, top-level `await` and dynamic `import()` all work (each of them is a SyntaxError in QJSEngine).
 * **Intentionally absent:** the V4 interop layer (`QJSManagedValue`, `QJSPrimitiveValue`, `coerceValue()`, `fromVariant()` — it mirrors the V4 memory model), engine-less `QJSValue(42)` constructors (every value is bound to its engine: thread-safety by design), `isVariant()` / `isUrl()` (deprecated in Qt 6.9 / V4-specific URL objects — Qt value types such as QUrl, QPointF, QSizeF or QRectF convert to `undefined` here, where V4 wraps them into value objects; strings still coerce back into such parameters where Qt's own QVariant conversion accepts them), `uiLanguage()` (JS-driven language switching is out of scope for console applications).
-* **Minor divergences:** `newSymbol()` follows ECMA-262 (the `description` is set; V4 leaves it undefined), `console.count()` keys counters by the printed label instead of by script and line, the `qsTr()` translation context is fixed, and `Object.keys()` invokes C++ getters (a throwing getter fails the enumeration), where QJSEngine never invokes getters during key enumeration.
+* **Minor divergences:** `newSymbol()` follows ECMA-262 (the `description` is set; V4 leaves it undefined), `console.count()` keys counters by the printed label instead of by script and line number, the `qsTr()` translation context is fixed, and `Object.keys()` invokes C++ getters (a throwing getter fails the enumeration), where QJSEngine never invokes getters during key enumeration.
 
 <details>
 <summary>Fine print: exact divergences</summary>
@@ -61,21 +61,31 @@ The core is **quickjs-ng** (ng — next generation) — a fork of the original Q
 
 **Additional API capabilities**
 
-Since QuickJSEngine was created for console applications, it includes performance and safety management functions that QJSEngine does not have:
+Since QuickJSEngine was created for console applications, it includes capabilities that QJSEngine does not have:
 
-* **Limits management:** `setExecutionTimeoutMs()` (wall-clock, per run), `setStepBudget()` (deterministic per-run budget of executed engine steps — the testing-friendly complement to the timeout: no timing, a run under the budget always completes, a runaway loop or catastrophic-backtracking regex is interrupted after at most the budget plus one poll interval), `setMemoryLimit()`, `setMaxStackSize()`. Protection against malicious scripts (DoS) and hangs. Defaults: the JS heap is capped at 64 MiB and the JS recursion budget is 512 KiB plus a calibrated C machinery allowance, clamped to the real bounds of the engine thread's stack; the timeout and the step budget are off by default. The measured thread-stack floor is cached per thread and is not invalidated on stack switches: hosts using fibers/coroutines should create the engine while running on the deepest stack the engine will ever execute on.
-* **Bytecode cache management:** `setEvalCacheEnabled()`, `setEvalCacheLimit()`, `clearEvalCache()`. Fine-tuning of memory consumption for frequent `evaluate()` calls with dynamically generated strings.
-* **Monitoring:** `version()` (the quickjs-ng version), `memoryUsage()` (memory statistics), `setGCThreshold()` (manual tuning of the garbage collector threshold).
-* **Extended evaluate:** support for passing a starting line number, `evaluate(script, fileName, lineNumber)`, for precise integration of JS errors into C++ logs.
-* **BigInt:** full `BigInt` support (conversion to `qint64`/`quint64` and back without precision loss for numbers above `2^53 - 1`).
-* **QJSValue::engine():** removed back in Qt 5 and absent in Qt 6, but I needed it in a multi-script object to determine which script a function was launched from.
+* `setExecutionTimeoutMs(ms)` — wall-clock execution time limit per script run. 0 disables it (the default). Protects against hangs and malicious scripts (DoS): an infinite loop or a catastrophic-backtracking regex is interrupted once the time runs out.
+* `setStepBudget(steps)` — deterministic limit on executed engine steps per run. Unlike the timeout it does not depend on machine speed, which makes it test-friendly: a run that stays below the budget always completes, and a runaway loop is interrupted after at most the budget plus one poll interval. 0 disables it (the default).
+* `setMemoryLimit(bytes)` — JS heap cap. The default is 64 MiB.
+* `setMaxStackSize(bytes)` — JS recursion budget (stack guard). The default is 512 KiB plus a calibrated C-code allowance, clamped to the real bounds of the engine thread's stack; 0 disables the guard. The measured stack floor is cached per thread and not re-measured on stack switches: with coroutines or fibers, create the engine on the deepest stack it will ever run on.
+* `setEvalCacheEnabled(bool)` — enables/disables the compiled-bytecode cache for repeated `evaluate()` calls with the same string (on by default).
+* `setEvalCacheLimit(n)` — number of bytecode-cache entries kept (8 by default); worth limiting when `evaluate()` is called often with dynamically generated strings.
+* `clearEvalCache()` — frees the bytecode cache immediately.
+* `setAutoProcessPromises(bool)` — automatic processing of the microtask queue (`Promise`/`.then`) at the end of every top-level run — `evaluate()`, a C++-invoked call, a signal handler (on by default); when off, the queue is left to the host.
+* `version()` — the quickjs-ng version string.
+* `memoryUsage()` — detailed engine memory statistics (the `JSMemoryUsage` struct).
+* `setGCThreshold(bytes)` — initial garbage-collector trigger threshold.
+* `setDumpFlags(flags)` — debug engine flags: dumps of leaked atoms, objects and strings on engine destruction.
+* `evaluate(script, fileName, lineNumber)` — starting line number, so JS errors land on the right lines in C++ logs.
+* `translateJsError(message)` — translates engine error messages into Russian (details above, in the divergence list).
+* BigInt — full support: conversion to `qint64`/`quint64` and back without precision loss for numbers above `2^53 - 1`.
+* `QQuickJSValue::engine()` — returns the engine the value belongs to. Removed from QJSValue back in Qt 5 and absent in Qt 6, but I needed it in a multi-script object to determine which script a function was launched from.
 
 ## Project structure
 
 * **01_example** — a simple example of using QuickJSEngine and QJSEngine.
 * **02_speed** — a benchmark comparing the speed of QuickJSEngine and QJSEngine.
 * **03_tests** — tests verifying that QuickJSEngine behavior matches QJSEngine.
-* **04_leakgate** — a long-run memory leak detector (a memory-growth regression gate over a repeated workload in one engine).
+* **04_leakgate** — a long-run memory leak detector: it repeats the same workload in one engine many times and checks that memory consumption does not grow from cycle to cycle.
 * **quickjs-ng** — the quickjs-ng core sources.
 * **src** — the QuickJSEngine wrapper sources.
 
@@ -97,7 +107,7 @@ The **QuickJSEngine** wrapper itself is distributed under the terms of [The Unli
 
 ## Performance tests
 
-The benchmark suite (02_speed) is built around the embedding scenario: a C++ application running monitoring scripts, passing QObjects and QVariants across the bridge, re-evaluating scripts, creating and destroying engines. The weighted score therefore measures "host bridge + mixed scripting", not "faster JavaScript engine": in pure compute V4's JIT keeps the crown on several workloads (Math loop 1.20x, Object creation 2.03x, and decisively RegExp 14.5x), while the interpreter takes others (Fibonacci 0.74x, function calls 0.77x, JSON.parse 0.57x, string munging 0.48x). Performance also depends on the processor architecture: V4's JIT advantage grows on fast cores with large caches, while the interpreter scales more uniformly.
+The benchmark suite (02_speed) is built around the embedding scenario: a C++ application running monitoring scripts, passing QObjects and QVariants across the bridge, re-evaluating scripts, creating and destroying engines. The weighted score therefore measures "host bridge + mixed scripting", not "faster JavaScript engine": in pure compute V4's JIT keeps the crown on several workloads (Object creation 1.50–2.01x, Regex 1.25–2.80x, Math loop 1.18–1.43x on Linux), while the interpreter takes others (Fibonacci 0.64–0.76x, function calls 0.53–0.90x, JSON.parse 0.54–0.77x, string operations 0.47–0.63x). The bytecode cache makes a repeated `evaluate()` of the same string 25–50x faster (Eval warm 0.02–0.04x). Performance also depends on the processor: the JIT's advantage grows on fast cores with large caches, while the interpreter scales more uniformly — on the slow CPU (Intel i3-7100 in the table below) even the Math loop goes to the interpreter (0.96x). The weighted verdict is the same on all three machines: QuickJSEngine is 19–29% faster.
 
 On Orange Pi Zero (not Zero 3) (ARMv7, 512 MB RAM) QJSEngine could not finish the test suite (measured on the earlier 24-case set): the OOM-killer terminates the process on the Promise test (the engine holds ~420 MB of memory that is not released until the engine is recreated). QuickJSEngine finished the whole suite with a peak consumption of 88 MB and zero memory retention after garbage collection.
 
@@ -217,4 +227,63 @@ Relative score (out of 237):
 Throughput index (geometric mean of ops/sec, higher = faster):
   QJSEngine (Qt V4) : 2604119.27
   QQuickJSEngine    : 3703728.22
+```
+
+```text
+======================================================================================
+Intel(R) Core(TM) i3-7100 CPU @ 3.90GHz, 64-bit, Windows 10 Version 22H2, Qt 6.11.2
+======================================================================================
+Test                                       |      Qt V4 |    QuickJS |   Ratio | Weight | Winner
+--------------------------------------------------------------------------------------------------
+Math loop                                  |    41.2 ns |    39.5 ns |   0.96x |     15 | QuickJS
+Function call overhead                     |   112.2 ns |    59.2 ns |   0.53x |      5 | QuickJS
+Fibonacci (fib 30)                         |  212.03 ms |  136.54 ms |   0.64x |      5 | QuickJS
+Object creation                            |    77.9 ns |   156.8 ns |   2.01x |     10 | Qt V4
+Array access                               |   129.0 ns |   114.2 ns |   0.89x |      5 | QuickJS
+Regex (log-line match)                     |    1.18 us |    3.31 us |   2.80x |      5 | Qt V4
+JSON.parse (small)                         |    2.82 us |    2.16 us |   0.77x |      5 | QuickJS
+JSON.stringify (small)                     |    4.08 us |    2.99 us |   0.73x |      5 | QuickJS
+String ops (split+join)                    |    3.29 us |    2.07 us |   0.63x |      5 | QuickJS
+C++ -> JS call                             |    68.3 ns |   102.0 ns |   1.49x |     15 | Qt V4
+JS -> C++ method (hoisted)                 |   224.9 ns |   117.6 ns |   0.52x |     15 | QuickJS
+JS -> C++ method (inline)                  |   477.9 ns |   178.1 ns |   0.37x |     10 | QuickJS
+Wrapper cache (newQObject)                 |    33.5 ns |    28.8 ns |   0.86x |      5 | QuickJS
+Identity (getChild)                        |    97.6 ns |    90.0 ns |   0.92x |      5 | QuickJS
+Signal emit, no listeners                  |    14.1 ns |    15.4 ns |   1.09x |      2 | Qt V4
+Signal emit, 1 JS callback                 |   118.2 ns |   100.7 ns |   0.85x |      5 | QuickJS
+Signal emit, 3 JS callbacks                |   323.4 ns |   247.5 ns |   0.77x |      5 | QuickJS
+Promise microtasks                         |    2.11 us |    1.53 us |   0.72x |      5 | QuickJS
+QVariant: String JS->C++                   |   216.5 ns |   246.8 ns |   1.14x |      5 | Qt V4
+QVariant: Map JS->C++                      |   322.4 ns |    1.02 us |   3.16x |      5 | Qt V4
+QVariant: List JS->C++                     |   405.8 ns |   498.0 ns |   1.23x |      5 | Qt V4
+QVariant: String C++->JS                   |   150.2 ns |   161.3 ns |   1.07x |      5 | Qt V4
+QVariant: Map C++->JS                      |    1.11 us |   639.8 ns |   0.58x |      5 | QuickJS
+QVariant: List C++->JS                     |   526.3 ns |   314.9 ns |   0.60x |      5 | QuickJS
+QVariant: List 32 C++ -> JS                |    1.72 us |    1.18 us |   0.68x |      5 | QuickJS
+QVariant: StringList 16 C++ -> JS (wrap)   |   390.3 ns |   762.3 ns |   1.95x |      0 | Qt V4
+QVariant: StringList 16 C++ -> JS consume  |    4.17 us |    1.83 us |   0.44x |      5 | QuickJS
+QVariant: StringList 16 JS->C++            |   706.7 ns |    3.01 us |   4.26x |      5 | Qt V4
+Property cache                             |   155.8 ns |   113.7 ns |   0.73x |     10 | QuickJS
+Property write (int)                       |   136.0 ns |    89.7 ns |   0.66x |      5 | QuickJS
+Property write (UTF string)                |   176.3 ns |   206.0 ns |   1.17x |      5 | Qt V4
+Negative cache                             |   109.9 ns |    78.1 ns |   0.71x |      5 | QuickJS
+Eval warm (cache hit)                      |   13.91 us |   329.9 ns |   0.02x |      5 | QuickJS
+Eval cold (compile)                        |   13.81 us |    4.19 us |   0.30x |      5 | QuickJS
+Eval thrash (limit vs unique)              |   13.16 us |    9.80 us |   0.74x |      0 | QuickJS
+Wrapper churn (create/delete)              |    4.19 us |    4.80 us |   1.15x |      5 | Qt V4
+UTF property                               |   207.5 ns |   144.3 ns |   0.70x |      5 | QuickJS
+Heavy object (property reads)              |   157.1 ns |   109.2 ns |   0.70x |     10 | QuickJS
+Heavy object (method calls)                |   192.8 ns |    92.8 ns |   0.48x |     10 | QuickJS
+Engine ctor+dtor                           |  450.41 us |  177.10 us |   0.39x |      0 | QuickJS
+--------------------------------------------------------------------------------------
+Relative score (out of 237):
+  QJSEngine (Qt V4) : 106.56
+  QQuickJSEngine    : 130.44
+  (relative score requires both engines; single-engine run)
+  (3 weight-0 row(s): informational, excluded from both aggregates)
+  Winner: QQuickJSEngine (22.40% faster)
+
+Throughput index (geometric mean of ops/sec, higher = faster):
+  QJSEngine (Qt V4) : 1806546.04
+  QQuickJSEngine    : 2311550.67
 ```
