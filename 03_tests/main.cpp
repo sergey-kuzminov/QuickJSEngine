@@ -998,7 +998,111 @@ static void runPropertyTypeCoercionTests()
                     !s3.isError() && dObj->property("dynN").isValid()
                         && dEng.evaluate("d.dynN === null").toBool(),
                     QStringLiteral("got='%1'").arg(s3.toString()));
+
+        // Symbol-keyed writes are plain JS properties of the wrapper, like
+        // QJSEngine: the description is not a property name, so no C++
+        // dynamic property may appear (a description-less symbol would
+        // otherwise install an empty-named one).
+        QQuickJSValue symWrite = dEng.evaluate("var s = Symbol('symKey'); d[s] = 42; d[s]");
+        TEST_RESULT("QDynamic: symbol-keyed write stays on the wrapper (V4 parity)",
+                    symWrite.toInt() == 42
+                        && dEng.evaluate("Object.getOwnPropertySymbols(d).length").toInt() == 1
+                        && dEng.evaluate("typeof d.symKey").toString() == QStringLiteral("undefined")
+                        && !dObj->property("symKey").isValid(),
+                    QStringLiteral("got='%1' dyn=%2").arg(symWrite.toString(), QString::fromUtf8(dObj->dynamicPropertyNames().join(','))));
+        QQuickJSValue symNoDesc = dEng.evaluate("var s2 = Symbol(); d[s2] = 7; d[s2]");
+        const QList<QByteArray> dynAfterSymbol = dObj->dynamicPropertyNames();
+        TEST_RESULT("QDynamic: description-less symbol-keyed write stays on the wrapper",
+                    symNoDesc.toInt() == 7
+                        && !dynAfterSymbol.contains("")
+                        && !dynAfterSymbol.contains("symKey")
+                        && dEng.evaluate("Object.getOwnPropertySymbols(d).length").toInt() == 2,
+                    QStringLiteral("got='%1' dyn=%2").arg(symNoDesc.toString(), QString::fromUtf8(dynAfterSymbol.join(','))));
+        QQuickJSValue symDelete = dEng.evaluate(
+            "var s3 = Object.getOwnPropertySymbols(d)[0]; delete d[s3]; Object.getOwnPropertySymbols(d).length");
+        TEST_RESULT("QDynamic: symbol-keyed property deletes",
+                    symDelete.toInt() == 1,
+                    QStringLiteral("got='%1'").arg(symDelete.toString()));
+
+        // [[Delete]] of a property the wrapper does not have succeeds, and a
+        // strict-mode delete must not throw - exactly like QJSEngine (the
+        // handler is consulted for every unknown name, so it cannot report
+        // "not deletable" for names that are simply absent).
+        QQuickJSValue delUnknown = dEng.evaluate("delete d.noSuchProp");
+        TEST_RESULT("QDynamic: delete of an unknown property returns true",
+                    delUnknown.toBool(),
+                    QStringLiteral("got='%1'").arg(delUnknown.toString()));
+        QQuickJSValue delStrict = dEng.evaluate(
+            "(function(){'use strict'; return delete d.noSuchProp;})()");
+        TEST_RESULT("QDynamic: strict-mode delete of an unknown property does not throw",
+                    delStrict.toBool(),
+                    QStringLiteral("got='%1'").arg(delStrict.toString()));
+        QQuickJSValue delProto = dEng.evaluate("delete d.__proto__");
+        TEST_RESULT("QDynamic: delete of an inherited accessor name returns true",
+                    delProto.toBool(),
+                    QStringLiteral("got='%1'").arg(delProto.toString()));
+        QQuickJSValue delDyn = dEng.evaluate("d.dynDel = 1; delete d.dynDel");
+        TEST_RESULT("QDynamic: delete of a dynamic property removes it and returns true",
+                    delDyn.toBool() && !dObj->property("dynDel").isValid(),
+                    QStringLiteral("got='%1'").arg(delDyn.toString()));
         delete dObj;
+    }
+
+    // Inherited accessors keep [[Set]] semantics (QJSEngine parity): the
+    // wrapper's set handler runs INSTEAD of the engine's prototype walk,
+    // so Object.prototype.__proto__ must still work and an inherited
+    // setter must run instead of being shadowed by a dynamic property.
+    {
+        QQuickJSEngine pEng;
+        auto* pObj = new RegressionTestObject();
+        pEng.globalObject().setProperty("p", pEng.newQObject(pObj));
+        QQuickJSValue protoWrite = pEng.evaluate("p.__proto__ = null; Object.getPrototypeOf(p) === null");
+        TEST_RESULT("QDynamic: __proto__ write sets the wrapper prototype (V4 parity)",
+                    protoWrite.toBool() && pObj->dynamicPropertyNames().isEmpty(),
+                    QStringLiteral("got='%1' dyn=%2").arg(protoWrite.toString(), QString::fromUtf8(pObj->dynamicPropertyNames().join(','))));
+        delete pObj;
+    }
+    {
+        QQuickJSEngine sEng;
+        auto* sObj = new RegressionTestObject();
+        sEng.globalObject().setProperty("s", sEng.newQObject(sObj));
+        QQuickJSValue setterRan = sEng.evaluate(
+            "globalThis.hit = 0; Object.defineProperty(Object.prototype, 'x', "
+            "{set(v){ globalThis.hit = v; }, get(){ return 99; }, configurable: true}); s.x = 5; globalThis.hit");
+        TEST_RESULT("QDynamic: inherited setter runs instead of a dynamic property (V4 parity)",
+                    setterRan.toInt() == 5
+                        && sEng.evaluate("s.x").toInt() == 99
+                        && !sObj->property("x").isValid(),
+                    QStringLiteral("got='%1' dyn=%2").arg(setterRan.toString(), QString::fromUtf8(sObj->dynamicPropertyNames().join(','))));
+        QQuickJSValue getterOnly = sEng.evaluate(
+            "Object.defineProperty(Object.prototype, 'g', {get(){ return 1; }, configurable: true}); s.g = 5; 'done'");
+        TEST_RESULT("QDynamic: inherited getter-only write does not create a dynamic property",
+                    getterOnly.toString() == QStringLiteral("done")
+                        && !sObj->property("g").isValid()
+                        && sEng.evaluate("s.g").toInt() == 1,
+                    QStringLiteral("got='%1' dyn=%2").arg(getterOnly.toString(), QString::fromUtf8(sObj->dynamicPropertyNames().join(','))));
+        delete sObj;
+    }
+
+    // A non-extensible wrapper takes no NEW dynamic property, exactly like
+    // any other object (V4 parity): only an already existing dynamic
+    // property may still be updated. Symbol-keyed writes go through the
+    // engine's define path, so the caller's throw policy applies there.
+    {
+        QQuickJSEngine xEng;
+        auto* xObj = new RegressionTestObject();
+        xEng.globalObject().setProperty("x", xEng.newQObject(xObj));
+        xEng.evaluate("x.existing = 1; Object.preventExtensions(x); x.fresh = 2; typeof x.fresh + '|' + x.existing");
+        TEST_RESULT("QDynamic: non-extensible wrapper rejects a new dynamic property (V4 parity)",
+                    !xObj->property("fresh").isValid() && xObj->property("existing").toInt() == 1,
+                    QStringLiteral("dyn=%1").arg(QString::fromUtf8(xObj->dynamicPropertyNames().join(','))));
+        QQuickJSValue symStrict = xEng.evaluate(
+            "var s = Symbol(); (function(){'use strict'; try { x[s] = 1; return 'no-throw'; } catch(e) { return 'throw'; }})()");
+        TEST_RESULT("QDynamic: non-extensible wrapper strict symbol write throws (V4 parity)",
+                    symStrict.toString() == QStringLiteral("throw")
+                        && xEng.evaluate("Object.getOwnPropertySymbols(x).length").toInt() == 0,
+                    QStringLiteral("got='%1'").arg(symStrict.toString()));
+        delete xObj;
     }
 
     qEng.evaluate("testObj.objProp = testObj");
@@ -1478,6 +1582,27 @@ static void runAllTests(const bool runDangerous) {
         compareQObjectEngines("QObject: Const Prop Write", obj, "testObj.readOnlyProp = 10; testObj.readOnlyProp");
         compareQObjectEngines("QObject: Object.keys", obj, "Object.keys(testObj).length > 0");
         compareQObjectEngines("QObject: for...in", obj, "let count=0; for(let k in testObj) count++; count > 0");
+        // Methods and signals are enumerable like in QJSEngine: Object.keys()
+        // and for-in must list them, not only the properties.
+        {
+            QJSEngine qtK;
+            QQuickJSEngine qK;
+            qtK.globalObject().setProperty("testObj", qtK.newQObject(obj));
+            qK.globalObject().setProperty("testObj", qK.newQObject(obj));
+            const QString qtKeys = qtK.evaluate(
+                "JSON.stringify(Object.keys(testObj).filter(k => k === 'add' || k === 'valueChanged').sort())").toString();
+            const QString qKeys = qK.evaluate(
+                "JSON.stringify(Object.keys(testObj).filter(k => k === 'add' || k === 'valueChanged').sort())").toString();
+            const QString qtForIn = qtK.evaluate(
+                "var hit=[]; for (var k in testObj) if (k === 'add' || k === 'valueChanged') hit.push(k); JSON.stringify(hit.sort())").toString();
+            const QString qForIn = qK.evaluate(
+                "var hit=[]; for (var k in testObj) if (k === 'add' || k === 'valueChanged') hit.push(k); JSON.stringify(hit.sort())").toString();
+            TEST_RESULT("QObject: methods and signals are enumerable (V4 parity)",
+                        qtKeys == QStringLiteral("[\"add\",\"valueChanged\"]") && qKeys == qtKeys
+                            && qtForIn == qtKeys && qForIn == qtKeys,
+                        QStringLiteral("keys: QJSEngine='%1', QuickJS='%2'; for-in: QJSEngine='%3', QuickJS='%4'")
+                            .arg(qtKeys, qKeys, qtForIn, qForIn));
+        }
         compareQObjectEngines("QObject: Reflect.ownKeys", obj, "Reflect.ownKeys(testObj).length > 0");
         compareQObjectEngines("QObject: getOwnPropertyDescriptor", obj, "typeof Object.getOwnPropertyDescriptor(testObj, 'value') === 'object'");
         compareQObjectEngines("Functions: typeof method", obj, "typeof testObj.add === 'function'");
@@ -1983,6 +2108,31 @@ static void runAllTests(const bool runDangerous) {
             const int qI = qEng.fromScriptValue<int>(qEng.evaluate("4.7"));
             TEST_RESULT("API: fromScriptValue<int> number coercion parity", qI == qtI,
                         QStringLiteral("QJSEngine=%1, QuickJS=%2").arg(qtI).arg(qI));
+        }
+
+        // setProperty() templates: a QByteArray value is a QVariant value (its
+        // JS form is an ArrayBuffer, exactly like toScriptValue), not a C
+        // string - the implicit QByteArray->const char* conversion must not
+        // truncate it at an embedded NUL. nullptr and a null C string are null
+        // values, not empty strings.
+        {
+            QQuickJSEngine tEng;
+            const QByteArray nulBa("a\0b", 3);
+            tEng.setProperty("ba", nulBa);
+            tEng.setProperty("nul", nullptr);
+            tEng.setProperty("cnull", static_cast<const char*>(nullptr));
+            QQuickJSValue holder = tEng.newObject();
+            holder.setProperty("ba", nulBa);
+            tEng.setProperty("h", holder);
+            TEST_RESULT("API: setProperty(QByteArray) gives an ArrayBuffer (toScriptValue parity)",
+                        tEng.evaluate("ba instanceof ArrayBuffer && ba.byteLength === 3").toBool(),
+                        QStringLiteral("got='%1'").arg(tEng.evaluate("typeof ba + ' ' + ba.byteLength").toString()));
+            TEST_RESULT("API: value setProperty(QByteArray) keeps embedded NUL bytes",
+                        tEng.evaluate("h.ba instanceof ArrayBuffer && h.ba.byteLength === 3").toBool(),
+                        QStringLiteral("got='%1'").arg(tEng.evaluate("typeof h.ba + ' ' + h.ba.byteLength").toString()));
+            TEST_RESULT("API: setProperty(nullptr) and a null C string give JS null",
+                        tEng.evaluate("nul === null && cnull === null").toBool(),
+                        QStringLiteral("got='%1'").arg(tEng.evaluate("typeof nul + ' ' + typeof cnull").toString()));
         }
 
         // errorType(): the class of an error object, NoError otherwise

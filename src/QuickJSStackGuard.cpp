@@ -383,6 +383,7 @@ void QQuickJSEngine::setMaxStackSize(size_t size) {
     // effective guard budget adds the calibrated machinery allowance on top
     // and is re-clamped at every top-level entry; call from the engine's
     // thread, like the other setters of this class.
+    ensureEngineThread();
     m_stackBudgetBytes = size;
     reanchorStackGuard();
 }

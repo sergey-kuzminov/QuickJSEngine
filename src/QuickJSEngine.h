@@ -65,6 +65,17 @@ constexpr int AtomNameCacheLimit = 1024;
 // QQuickJSEngine::setMaxStackSize and reanchorStackGuard()).
 constexpr size_t DefaultStackBudget = 512 * 1024;
 
+// The setProperty() templates map a `const char*` value (and a string
+// literal) to a QString. QByteArray converts to `const char*` through its
+// implicit conversion operator, but must take the QVariant route instead:
+// its JS form is an ArrayBuffer (toScriptValue parity), and the C-string
+// form would truncate it at an embedded NUL. std::nullptr_t is a null
+// value, not an empty string.
+template<typename T>
+inline constexpr bool IsCStringValue =
+    std::is_convertible_v<T, const char*> && !std::is_null_pointer_v<T>
+    && !std::is_same_v<std::decay_t<T>, QByteArray>;
+
 class JSGenericReceiver;
 struct JSQObjectData;
 struct MetaCacheEntry;
@@ -197,16 +208,27 @@ public:
 
     template<typename T>
     void setProperty(const QString& name, const T& value) {
-        if constexpr (std::is_convertible_v<T, const char*>) {
-            setProperty(name, QString::fromUtf8(value));
+        if constexpr (IsCStringValue<T>) {
+            const char* const s = value;
+            if (s) {
+                setProperty(name, QString::fromUtf8(s));
+            } else {
+                // A null C string is a null value, like QQuickJSValue::setProperty.
+                setProperty(name, QVariant::fromValue(nullptr));
+            }
         } else {
             setProperty(name, QVariant::fromValue(value));
         }
     }
     template<typename T>
     void setProperty(const char* name, const T& value) {
-        if constexpr (std::is_convertible_v<T, const char*>) {
-            setProperty(name, QString::fromUtf8(value));
+        if constexpr (IsCStringValue<T>) {
+            const char* const s = value;
+            if (s) {
+                setProperty(name, QString::fromUtf8(s));
+            } else {
+                setProperty(name, QVariant::fromValue(nullptr));
+            }
         } else {
             setProperty(name, QVariant::fromValue(value));
         }
@@ -668,7 +690,7 @@ void QQuickJSValue::setProperty(const QString& name, const T& value) {
 
     if constexpr (std::is_null_pointer_v<T>) {
         setProperty(name, QQuickJSValue(jsEngine, JS_NULL, true));
-    } else if constexpr (std::is_convertible_v<T, const char*>) {
+    } else if constexpr (IsCStringValue<T>) {
         // Null test through a real pointer: `value` is a reference, and for
         // an array T (a string literal) GCC's -Wnonnull-compare flags a
         // direct test even though the decayed pointer is never null.
@@ -690,7 +712,7 @@ void QQuickJSValue::setProperty(const char* name, const T& value) {
 
     if constexpr (std::is_null_pointer_v<T>) {
         setProperty(name, QQuickJSValue(jsEngine, JS_NULL, true));
-    } else if constexpr (std::is_convertible_v<T, const char*>) {
+    } else if constexpr (IsCStringValue<T>) {
         // See the QString overload for why the null test goes through a
         // real pointer (-Wnonnull-compare on array T instantiations).
         const char* const s = value;
@@ -711,7 +733,7 @@ void QQuickJSValue::setProperty(quint32 arrayIndex, const T& value) {
 
     if constexpr (std::is_null_pointer_v<T>) {
         setProperty(arrayIndex, QQuickJSValue(jsEngine, JS_NULL, true));
-    } else if constexpr (std::is_convertible_v<T, const char*>) {
+    } else if constexpr (IsCStringValue<T>) {
         // See the QString overload for why the null test goes through a
         // real pointer (-Wnonnull-compare on array T instantiations).
         const char* const s = value;

@@ -15,6 +15,16 @@
 
 namespace {
 
+// A symbol atom must never take the dynamic-property path: a symbol's
+// description is not a property name (a description-less symbol would
+// otherwise install a C++ dynamic property with an empty name), and
+// QJSEngine keeps symbol-keyed properties on the wrapper itself.
+bool atomIsSymbol(JSContext* ctx, JSAtom atom)
+{
+    ScopedJSValue v(ctx, JS_AtomToValue(ctx, atom));
+    return JS_IsSymbol(v.value());
+}
+
 // ONE read primitive for both metacall slots: a property read (op =
 // ReadProperty, one-slot array) and a method invocation (op =
 // InvokeMetaMethod, where args[1..] hold the converted arguments and args[0]
@@ -338,7 +348,10 @@ int QuickJSQObjectProxy::qobject_get_own_property(JSContext* ctx, JSPropertyDesc
                 return 1;
             } else if (it->kind == MetaCacheEntry::Kind::Method) {
                 if (desc) {
-                    desc->flags = 0;
+                    // Methods are enumerable like in QJSEngine (Object.keys()
+                    // and for-in see them), while staying read-only and
+                    // non-configurable (delete reports false) by design.
+                    desc->flags = JS_PROP_ENUMERABLE;
                     desc->getter = JS_UNDEFINED;
                     desc->setter = JS_UNDEFINED;
                     desc->value = getMethodProxy(engine, ctx, data, prop, *it);
@@ -384,6 +397,12 @@ int QuickJSQObjectProxy::qobject_get_own_property(JSContext* ctx, JSPropertyDesc
                 break;
             }
         }
+
+        // Symbol-keyed lookups never map to a C++ dynamic property: the
+        // description is not a property name, and QJSEngine keeps such
+        // properties on the wrapper itself (the own-property lookup that
+        // precedes this handler already found a stored one).
+        if (atomIsSymbol(ctx, prop)) return 0;
 
         const QString nameQ = QuickJSConvert::atomName(engine, ctx, prop);
         if (!nameQ.isNull()) {
@@ -471,7 +490,9 @@ int QuickJSQObjectProxy::qobject_get_own_property_names(JSContext* ctx, JSProper
         };
 
         for (JSAtom atom : metaCache->methodAtoms) {
-            if (!addAtom(JS_DupAtom(ctx, atom), false)) return -1;
+            // Enumerable like in QJSEngine: for-in and Object.keys() list the
+            // methods and signals, not only the properties.
+            if (!addAtom(JS_DupAtom(ctx, atom), true)) return -1;
         }
 
         for (JSAtom atom : metaCache->propertyAtoms) {
@@ -487,8 +508,6 @@ int QuickJSQObjectProxy::qobject_get_own_property_names(JSContext* ctx, JSProper
 }
 
 int QuickJSQObjectProxy::qobject_set_property(JSContext* ctx, JSValueConst this_obj, JSAtom prop, JSValueConst val, JSValueConst receiver, int flags) {
-    Q_UNUSED(receiver);
-    Q_UNUSED(flags);
     return invokeSafe(ctx, "set_property", [&]() -> int {
         QQuickJSEngine* engine = static_cast<QQuickJSEngine*>(JS_GetContextOpaque(ctx));
         auto data = static_cast<JSQObjectData*>(JS_GetOpaque(this_obj, engine->m_qobjectClassID));
@@ -778,6 +797,64 @@ int QuickJSQObjectProxy::qobject_set_property(JSContext* ctx, JSValueConst this_
             return -1;
         }
 
+        // Inherited accessors keep ECMAScript [[Set]] semantics (QJSEngine
+        // parity): this handler runs INSTEAD of the engine's own prototype
+        // walk, so a setter declared on a prototype (Object.prototype's
+        // __proto__, for example) must be looked up and invoked here rather
+        // than shadowed by the dynamic-property mirror below. A getter-only
+        // accessor fails the write like a read-only property; an inherited
+        // data property leaves the decision to the mirror (the documented
+        // wrapper extension).
+        {
+            ScopedJSValue proto(ctx, JS_GetPrototype(ctx, this_obj));
+            for (int hop = 0; JS_IsObject(proto.value()) && hop < 64; ++hop) {
+                JSPropertyDescriptor pd;
+                const int found = JS_GetOwnProperty(ctx, &pd, proto.value(), prop);
+                if (found < 0) return -1;
+                if (found > 0) {
+                    ScopedJSValue getter(ctx, pd.getter);
+                    ScopedJSValue setter(ctx, pd.setter);
+                    ScopedJSValue inheritedValue(ctx, pd.value);
+                    if (pd.flags & JS_PROP_GETSET) {
+                        if (JS_IsUndefined(setter.value())) {
+                            // [[Set]] without a setter fails like a read-only
+                            // property. The C++ API path (JS_PROP_THROW) gets
+                            // the engine's own message; the interpreter path
+                            // (JS_PROP_THROW_STRICT) relies on the boolean
+                            // result, which its strict-mode check cannot see
+                            // here (no public strict-mode query) - a silent
+                            // no-op in that corner instead of a dynamic
+                            // property.
+                            if (flags & JS_PROP_THROW) {
+                                JS_ThrowTypeError(ctx, "no setter for property");
+                                return -1;
+                            }
+                            return 0;
+                        }
+                        JSValueConst argv[1] = { val };
+                        ScopedJSValue ret(ctx, JS_Call(ctx, setter.value(), receiver, 1, argv));
+                        return JS_IsException(ret.value()) ? -1 : 1;
+                    }
+                    break;   // data property: the dynamic-property mirror decides
+                }
+                ScopedJSValue next(ctx, JS_GetPrototype(ctx, proto.value()));
+                if (JS_IsException(next.value())) return -1;
+                proto = ScopedJSValue(ctx, next.release());
+            }
+        }
+
+        // Symbol-keyed writes are plain JS properties of the wrapper, like
+        // QJSEngine: a symbol's description is not a property name, and the
+        // dynamic-property mirror below would otherwise install a bogus C++
+        // property (an empty-named one for a description-less symbol). The
+        // caller's throw policy is passed through so a non-extensible
+        // wrapper rejects the write exactly like an ordinary object.
+        if (atomIsSymbol(ctx, prop)) {
+            return JS_DefinePropertyValue(ctx, this_obj, prop, JS_DupValue(ctx, val),
+                                          JS_PROP_C_W_E
+                                              | (flags & (JS_PROP_THROW | JS_PROP_THROW_STRICT)));
+        }
+
         QByteArray dynName;
         bool foundInCache = false;
 
@@ -838,6 +915,21 @@ int QuickJSQObjectProxy::qobject_set_property(JSContext* ctx, JSValueConst this_
         if (Q_UNLIKELY(data->obj.isNull())) {
             JS_ThrowTypeError(ctx, "QObject has been deleted");
             return -1;
+        }
+
+        // A non-extensible wrapper takes no NEW dynamic property, exactly
+        // like any other object (QJSEngine parity): only an already existing
+        // dynamic property may still be updated. The strict-mode interpreter
+        // write cannot throw here (no public strict-mode query), so the
+        // silent no-op covers both modes; the C++ API path gets the engine's
+        // own TypeError.
+        if (!data->obj->property(dynName.constData()).isValid()
+                && !JS_IsExtensible(ctx, this_obj)) {
+            if (flags & JS_PROP_THROW) {
+                JS_ThrowTypeError(ctx, "object is not extensible");
+                return -1;
+            }
+            return 0;
         }
         data->obj.data()->setProperty(dynName.constData(), var);
         return 1;
@@ -1131,6 +1223,13 @@ int QuickJSQObjectProxy::qobject_delete_property(JSContext* ctx, JSValueConst ob
             return 0;
         }
 
+        // Symbol-keyed properties live on the wrapper (QJSEngine parity);
+        // a stored one is deleted by the own-property lookup before this
+        // handler, and an absent one must not fall through to the
+        // dynamic-property path (the description is not a property name).
+        // Like every not-found case below, delete reports success.
+        if (atomIsSymbol(ctx, prop)) return 1;
+
         for (auto& e : data->dynamicPropertyCache) {
             if (e.atom == prop) {
                 if (e.state == PropertyCacheState::Dynamic) {
@@ -1147,7 +1246,7 @@ int QuickJSQObjectProxy::qobject_delete_property(JSContext* ctx, JSValueConst ob
                     data->obj->setProperty(e.name.constData(), QVariant());
                     return 1;
                 }
-                return 0;
+                return 1;   // already gone: nothing to delete
             }
         }
 
@@ -1161,6 +1260,8 @@ int QuickJSQObjectProxy::qobject_delete_property(JSContext* ctx, JSValueConst ob
             }
         }
 
-        return 0;
+        // Not an own property at all: [[Delete]] succeeds (and a strict-mode
+        // delete must not throw), exactly like QJSEngine.
+        return 1;
     });
 }
