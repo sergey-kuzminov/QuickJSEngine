@@ -198,7 +198,7 @@ std::atomic<size_t> g_cachedMachineryAllowance{0};
 // consumers of frame addresses are affected by that: quickjs-ng's own
 // stack guard and this engine's exotic-architecture fallback in
 // currentStackPointer(). Verified against the vendored quickjs.c (the
-// master snapshot and the v0.18.0 release agree byte-for-byte here):
+// master snapshot and the v0.19.0 release agree byte-for-byte here):
 // js_get_stack_pointer() has NO inline-asm path at all - it returns
 // __builtin_frame_address(0) on EVERY clang/gcc build (x86_64 included;
 // an earlier revision of this comment claimed a raw-%rsp asm path on

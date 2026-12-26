@@ -510,7 +510,7 @@ QQuickJSValue QQuickJSEngine::newErrorObject(QQuickJSValue::ErrorType errorType,
     // these five classes: engine-created errors stay immune to scripts
     // replacing globalThis.TypeError etc. (QJSEngine parity — V4 also uses
     // its internal prototypes). EvalError/URIError have no C helpers in
-    // quickjs-ng 0.18 and keep the global-constructor fallback below.
+    // quickjs-ng 0.19 and keep the global-constructor fallback below.
     if (errorType != QQuickJSValue::EvalError && errorType != QQuickJSValue::URIError) {
         // "%s" stops at an embedded NUL; error messages are not expected
         // to contain one.

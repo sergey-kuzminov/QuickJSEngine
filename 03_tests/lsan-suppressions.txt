@@ -1,0 +1,25 @@
+# LeakSanitizer suppressions for the 03_tests harness.
+#
+# What this file is NOT for: hiding leaks of the wrapper or the vendored
+# quickjs-ng. Neither of them touches OpenSSL (0 references in the code);
+# the engine's own heap is gated separately by 04_leakgate (JS_DUMP_LEAKS
+# included), which stays clean.
+#
+# What it suppresses: allocations made by libcrypto itself through
+# CRYPTO_malloc - lazy initialization of its internal engine/error/random
+# state, cyclically self-referencing and never freed by design (process
+# lifetime state). On distributions whose Qt6Network links OpenSSL
+# directly (e.g. Gentoo), the test binary pulls libcrypto via
+# Qt6Qml -> Qt6Network -> libcrypto without any code of ours using it, and
+# that state shows up as indirect leaks at exit (observed: 604 B in 10
+# allocations, stacks cut to two frames because libcrypto is built without
+# frame pointers). Whether it is visible at all depends on the Qt build:
+# masked on the official 6.12.0 binaries, visible on 6.12.1 and on system
+# Qt builds.
+#
+# Usage:
+#   LSAN_OPTIONS=suppressions=<path to this file> ./tests
+#
+# To audit what is being suppressed before trusting this, get full stacks:
+#   ASAN_OPTIONS=malloc_context_size=30:fast_unwind_on_malloc=0
+leak:CRYPTO_malloc

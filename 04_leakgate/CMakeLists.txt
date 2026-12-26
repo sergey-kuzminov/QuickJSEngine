@@ -25,9 +25,22 @@ file(GLOB WRAPPER_SOURCES CONFIGURE_DEPENDS
 # and the JS stack-guard window stays healthy on fat Debug builds
 # (see 03_tests/CMakeLists.txt for the full rationale).
 option(QUICKJS_SLIM_VENDOR "Compile the vendored quickjs-ng optimized and without sanitizers (Debug too)" ON)
+# Vendor build shape flags. -fPIE: quickjs-ng 0.19.0 routes its global
+# function calls through the PLT when compiled -fPIC (Qt's standard
+# project setup turns CMAKE_POSITION_INDEPENDENT_CODE on), making the
+# interpreter ~1.9x slower on arithmetic-heavy loops; PIE-grade code
+# restores the 0.18 speed. Appended after -fPIC: the last codegen
+# flag wins.
+set(QJS_VENDOR_OPTIONS "")
 if(QUICKJS_SLIM_VENDOR AND NOT MSVC)
+    list(APPEND QJS_VENDOR_OPTIONS "$<$<CONFIG:Debug>:-O1>" "-fno-sanitize=address,undefined")
+endif()
+if(NOT MSVC)
+    list(APPEND QJS_VENDOR_OPTIONS "-fPIE")
+endif()
+if(QJS_VENDOR_OPTIONS)
     set_source_files_properties(${QUICKJS_NG_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O1>;-fno-sanitize=address,undefined")
+        COMPILE_OPTIONS "${QJS_VENDOR_OPTIONS}")
 endif()
 
 qt_add_executable(leakgate main.cpp

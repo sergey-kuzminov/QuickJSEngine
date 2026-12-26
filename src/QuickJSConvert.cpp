@@ -82,27 +82,11 @@ int QuickJSConvert::extractExceptionLine(JSContext* ctx, JSValueConst exc) {
     return line;
 }
 
-// quickjs-ng #1894: JS_GetTypedArrayBuffer returns a stale ta->length (the
-// view's length at CREATION time) for a length-tracking view over a resizable
-// ArrayBuffer: resize() down causes an out-of-bounds heap read (ASan: READ of
-// size 64 from a realloc'd 7-byte block), resize() up silently truncates.
-// JS_GetArrayBuffer is always honest, so the view span is
-// clamped to the live buffer, element-aligned (JS ta.byteLength semantics:
-// floor((byteLength-offset)/bpe)*bpe). After the upstream #1894 fix the
-// condition always holds - the clamp becomes a no-op. Buffer growth is not
-// cured by the binding: fixed/tracking views cannot be told apart via the
-// public API (waiting for upstream; see 03_tests "RAB grow").
-static QByteArray clampedByteArray(const uint8_t* buf, size_t bufSize,
-                                   size_t byteOffset, size_t byteLength,
-                                   size_t bytesPerElement)
-{
-    if (byteOffset >= bufSize) return QByteArray();   // view entirely past the end
-    size_t span = bufSize - byteOffset;
-    if (bytesPerElement > 1) span -= span % bytesPerElement;
-    return QByteArray(reinterpret_cast<const char*>(buf + byteOffset),
-                      static_cast<qsizetype>(qMin(byteLength, span)));
-}
-
+// quickjs-ng 0.19.0 (#1914): JS_GetTypedArrayBuffer reports the LIVE length
+// of a length-tracking view over a resizable ArrayBuffer, both after a
+// shrink and after a grow, and throws for an out-of-bounds fixed-length
+// view. The byteLength it returns is therefore always element-aligned and
+// inside the backing store, so the span is used as is.
 // Non-throwing buffer conversion for the ArrayBuffer/TypedArray/
 // SharedArrayBuffer family: returns a QByteArray wrapped in a QVariant, or
 // an invalid QVariant for anything else. JS_GetArrayBuffer and
@@ -128,7 +112,7 @@ static QVariant jsBufferToVariant(JSContext* ctx, JSValueConst val)
                 && !JS_IsNull(abuf.value()) && !JS_IsUndefined(abuf.value())) {
             size_t bufSize = 0;
             uint8_t* buf = JS_GetArrayBuffer(ctx, &bufSize, abuf.value());
-            if (buf) return QVariant(clampedByteArray(buf, bufSize, byteOffset, byteLength, bytesPerElement));
+            if (buf) return QVariant(QByteArray(reinterpret_cast<const char*>(buf + byteOffset), static_cast<qsizetype>(byteLength)));
             clearPendingException(ctx);
         }
         // JS_GetTypedArrayBuffer threw (or the buffer vanished between the
@@ -175,7 +159,7 @@ static QVariant jsBufferToVariant(JSContext* ctx, JSValueConst val)
             if (consumeException(ctx, abuf.value())) abuf = ScopedJSValue(ctx, JS_UNDEFINED);
             if (!JS_IsNull(abuf.value()) && !JS_IsUndefined(abuf.value())) {
                 buf = JS_GetArrayBuffer(ctx, &bufSize, abuf.value());
-                if (buf) return QVariant(clampedByteArray(buf, bufSize, byteOffset, byteLength, bytesPerElement));
+                if (buf) return QVariant(QByteArray(reinterpret_cast<const char*>(buf + byteOffset), static_cast<qsizetype>(byteLength)));
             }
         }
     }
@@ -354,7 +338,7 @@ QString QuickJSConvert::atomName(QQuickJSEngine* engine, JSContext* ctx, JSAtom 
 
 JSValue QuickJSConvert::mapToJSObject(QQuickJSEngine* engine, JSContext* ctx, const QVariantMap* mapPtr, int depth) {
     // Do not rewrite this loop over JS_NewObjectFrom: its fail path in
-    // quickjs-ng v0.18.0 double-frees values[i] when JS_SetProperty fails
+    // quickjs-ng v0.19.0 double-frees values[i] when JS_SetProperty fails
     // (e.g. a throwing setter on Object.prototype). The atom cache below
     // already provides the main win for maps.
     if (depth > MaxVariantConversionDepth) {
@@ -384,7 +368,7 @@ JSValue QuickJSConvert::mapToJSObject(QQuickJSEngine* engine, JSContext* ctx, co
 
 JSValue QuickJSConvert::hashToJSObject(QQuickJSEngine* engine, JSContext* ctx, const QVariantHash* hashPtr, int depth) {
     // See the note in mapToJSObject: JS_NewObjectFrom is unsafe on its fail
-    // path in v0.18.0, stay with per-key DefineProperty + atom cache.
+    // path in v0.19.0, stay with per-key DefineProperty + atom cache.
     if (depth > MaxVariantConversionDepth) {
         JS_ThrowRangeError(ctx, "Variant nesting too deep");
         return JS_EXCEPTION;
