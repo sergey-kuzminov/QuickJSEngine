@@ -185,6 +185,11 @@ public:
     void setRusName(const QString& val) { if (m_rusName == val) return; m_rusName = val; emit rusNameChanged(); }
 
     Q_INVOKABLE int add(int a, int b) { return a + b; }
+    // Same-name overloads for the dispatch benchmark: one int, one double,
+    // one string parameter.
+    Q_INVOKABLE int pick(int v) { return v + 1; }
+    Q_INVOKABLE int pick(double v) { return static_cast<int>(v) + 2; }
+    Q_INVOKABLE int pick(const QString& v) { return v.size() + 3; }
     // Direction decomposition (r5): sinkVariant measures the JS -> QVariant
     // argument conversion (empty body, nothing returned); the getVariant*
     // sources measure the QVariant -> JS return conversion from prebuilt
@@ -200,6 +205,9 @@ public:
     Q_INVOKABLE QVariant getVariantMap() const { return m_variantMap; }
     Q_INVOKABLE QVariant getVariantList() const { return m_variantList; }
     Q_INVOKABLE QObject* getChild() const { return m_child; }
+    // QObject argument sink: the "QObject* arg" row passes the child's
+    // wrapper, so the measured work is the JS wrapper -> QObject* conversion.
+    Q_INVOKABLE int sinkObject(QObject* o) { return o ? 1 : 0; }
     // Prebuilt lists: measure the C++ -> JS conversion only, no per-call
     // list construction (return-by-value is a cheap refcount bump).
     Q_INVOKABLE QVariantList getList32() const { return m_list32; }
@@ -352,7 +360,33 @@ struct BenchEngine {
     // a bytecode cache (Qt V4 always compiles, so warm == cold there).
     virtual void setEvalCacheEnabled(bool) {}
     virtual void setEvalCacheLimit(int) {}
+    // C++ -> JS call with another argument count (prepareCall()/callOnce()
+    // cover the two-argument shape); the function sums its int parameters.
+    virtual void prepareCallN(int) {}
+    virtual double callOnceN() { return 0; }
+    // Property access from C++ on the global `obj` wrapper (int property).
+    virtual void preparePropApi() {}
+    virtual double readPropOnce() { return 0; }
+    virtual void writePropOnce(int) {}
+    // Cold method lookup: wrap a fresh 40-method object as the global `o` and
+    // call every method once through the script function t(o) that
+    // prepareManyMethods() installs; cleanupManyMethods() releases the objects.
+    virtual void prepareManyMethods() {}
+    virtual void coldLookupOnce() {}
+    virtual void cleanupManyMethods() {}
 };
+
+// (function(p0, ..) { return p0 + p1 + .. }) with argc int parameters.
+static QString makeCallScript(int argc)
+{
+    if (argc == 0) return QStringLiteral("(function() { return 3; })");
+    QStringList params, terms;
+    for (int i = 0; i < argc; ++i) {
+        params << QStringLiteral("p%1").arg(i);
+        terms << QStringLiteral("p%1").arg(i);
+    }
+    return QStringLiteral("(function(%1) { return %2; })").arg(params.join(QLatin1Char(',')), terms.join(QLatin1Char('+')));
+}
 
 #ifndef SKIP_QT_BENCHMARK
 class QtBenchEngine : public BenchEngine {
@@ -381,9 +415,43 @@ public:
     void constructCycle(int n) override {
         for (int i = 0; i < n; ++i) { QJSEngine e; }
     }
+    void prepareCallN(int argc) override {
+        m_fnN = engine.evaluate(makeCallScript(argc));
+        m_argsN.clear();
+        for (int i = 0; i < argc; ++i) m_argsN << QJSValue(i + 1);
+    }
+    double callOnceN() override { return m_fnN.call(m_argsN).toNumber(); }
+    void preparePropApi() override { m_objVal = engine.globalObject().property(QStringLiteral("obj")); }
+    double readPropOnce() override { return m_objVal.property(QStringLiteral("value")).toNumber(); }
+    void writePropOnce(int v) override { m_objVal.setProperty(QStringLiteral("value"), QJSValue(v)); }
+    void prepareManyMethods() override {
+        m_coldParent = std::make_unique<QObject>();
+        evaluate(QStringLiteral("function t(o) { o.method0(1); o.method1(1); o.method2(1); o.method3(1); o.method4(1);"
+                                " o.method5(1); o.method6(1); o.method7(1); o.method8(1); o.method9(1);"
+                                " o.method10(1); o.method11(1); o.method12(1); o.method13(1); o.method14(1);"
+                                " o.method15(1); o.method16(1); o.method17(1); o.method18(1); o.method19(1);"
+                                " o.method20(1); o.method21(1); o.method22(1); o.method23(1); o.method24(1);"
+                                " o.method25(1); o.method26(1); o.method27(1); o.method28(1); o.method29(1);"
+                                " o.method30(1); o.method31(1); o.method32(1); o.method33(1); o.method34(1);"
+                                " o.method35(1); o.method36(1); o.method37(1); o.method38(1); o.method39(1); } 1;"));
+    }
+    void coldLookupOnce() override {
+        auto* o = new HeavyTestObject(m_coldParent.get());
+        engine.globalObject().setProperty(QStringLiteral("o"), engine.newQObject(o));
+        QJSEngine::setObjectOwnership(o, QJSEngine::CppOwnership);
+        evaluate(QStringLiteral("t(o)"));
+    }
+    void cleanupManyMethods() override {
+        m_coldParent.reset();
+        evaluate(QStringLiteral("o = undefined; 1;"));
+    }
 private:
     QJSValue m_fn;
     QJSValueList m_args;
+    QJSValue m_fnN;
+    QJSValueList m_argsN;
+    QJSValue m_objVal;
+    std::unique_ptr<QObject> m_coldParent;
 };
 #endif
 
@@ -396,7 +464,7 @@ public:
         engine.setExecutionTimeoutMs(0);
     }
     // Before member destruction, so the args release JSValues on a live engine.
-    ~QuickBenchEngine() override { delete m_callArgs; }
+    ~QuickBenchEngine() override { delete m_callArgs; delete m_callArgsN; }
     bool evaluate(const QString& script) override {
         QQuickJSValue r = engine.evaluate(script);
         if (r.isError()) {
@@ -419,6 +487,37 @@ public:
     }
     double callOnce() override { return m_fn.call(*m_callArgs).toDouble(); }
     void collectGarbage() override { engine.collectGarbage(); }
+    void prepareCallN(int argc) override {
+        m_fnN = engine.evaluate(makeCallScript(argc));
+        delete m_callArgsN;
+        m_callArgsN = new QList<QQuickJSValue>;
+        for (int i = 0; i < argc; ++i)
+            m_callArgsN->append(QQuickJSValue(&engine, engine.toJSValue(QVariant(i + 1)), true));
+    }
+    double callOnceN() override { return m_fnN.call(*m_callArgsN).toDouble(); }
+    void preparePropApi() override { m_objVal = engine.globalObject().property(QStringLiteral("obj")); }
+    double readPropOnce() override { return m_objVal.property(QStringLiteral("value")).toDouble(); }
+    void writePropOnce(int v) override { m_objVal.setProperty(QStringLiteral("value"), QVariant(v)); }
+    void prepareManyMethods() override {
+        m_coldParent = std::make_unique<QObject>();
+        evaluate(QStringLiteral("function t(o) { o.method0(1); o.method1(1); o.method2(1); o.method3(1); o.method4(1);"
+                                " o.method5(1); o.method6(1); o.method7(1); o.method8(1); o.method9(1);"
+                                " o.method10(1); o.method11(1); o.method12(1); o.method13(1); o.method14(1);"
+                                " o.method15(1); o.method16(1); o.method17(1); o.method18(1); o.method19(1);"
+                                " o.method20(1); o.method21(1); o.method22(1); o.method23(1); o.method24(1);"
+                                " o.method25(1); o.method26(1); o.method27(1); o.method28(1); o.method29(1);"
+                                " o.method30(1); o.method31(1); o.method32(1); o.method33(1); o.method34(1);"
+                                " o.method35(1); o.method36(1); o.method37(1); o.method38(1); o.method39(1); } 1;"));
+    }
+    void coldLookupOnce() override {
+        auto* o = new HeavyTestObject(m_coldParent.get());
+        engine.globalObject().setProperty(QStringLiteral("o"), engine.newQObject(o));
+        evaluate(QStringLiteral("t(o)"));
+    }
+    void cleanupManyMethods() override {
+        m_coldParent.reset();
+        evaluate(QStringLiteral("o = undefined; 1;"));
+    }
     void setEvalCacheEnabled(bool enabled) override { engine.setEvalCacheEnabled(enabled); }
     void setEvalCacheLimit(int limit) override { engine.setEvalCacheLimit(limit); }
     void constructCycle(int n) override {
@@ -437,6 +536,10 @@ public:
 private:
     QQuickJSValue m_fn;
     QList<QQuickJSValue>* m_callArgs = nullptr;
+    QQuickJSValue m_fnN;
+    QList<QQuickJSValue>* m_callArgsN = nullptr;
+    QQuickJSValue m_objVal;
+    std::unique_ptr<QObject> m_coldParent;
 };
 
 // =================================================================================
@@ -668,6 +771,21 @@ static QVector<BenchCase> buildCases(TestObject& obj)
         [](BenchEngine& e) { e.prepareCall(); },
         nullptr);
 
+    // The same call with other argument counts: the per-argument cost of the
+    // C++ -> JS argument plumbing (the two-argument shape is the row above).
+    static const QByteArray callNames[] = {"C++ -> JS call (0 args)", "C++ -> JS call (1 arg)",
+                                           "C++ -> JS call (5 args)", "C++ -> JS call (10 args)"};
+    const int callArgcs[] = {0, 1, 5, 10};
+    for (int k = 0; k < 4; ++k) {
+        const int argc = callArgcs[k];
+        add(callNames[k].constData(), 5, 1000000, false,
+            [](BenchEngine& e, int n) {
+                for (int i = 0; i < n; ++i) e.callOnceN();
+            },
+            [argc](BenchEngine& e) { e.prepareCallN(argc); },
+            nullptr);
+    }
+
     add("JS -> C++ method (hoisted)", 15, 1000000, false,
         [](BenchEngine& e, int n) {
             e.evaluate(QStringLiteral("function f(){ const m = obj.add; let s=0; for(let i=0;i<%1;i++){ s+=m(i, i+1); } return s; } f();").arg(n));
@@ -691,6 +809,13 @@ static QVector<BenchCase> buildCases(TestObject& obj)
     add("Identity (getChild)", 5, 1000000, false,
         [](BenchEngine& e, int n) {
             e.evaluate(QStringLiteral("function f(){ const m = obj.getChild; let r; for(let i=0;i<%1;i++){ r=m(); } return r; } f();").arg(n));
+        }, nullptr, nullptr);
+
+    // Mirror of Identity: a QObject wrapper as a method argument. The
+    // wrapper is hoisted, so the row is the JS -> QObject* conversion alone.
+    add("JS -> C++ method (QObject* arg)", 5, 1000000, false,
+        [](BenchEngine& e, int n) {
+            e.evaluate(QStringLiteral("function f(){ const c = obj.getChild(); const m = obj.sinkObject; let s=0; for(let i=0;i<%1;i++){ s+=m(c); } return s; } f();").arg(n));
         }, nullptr, nullptr);
 
     // ---- Signals ----
@@ -815,6 +940,25 @@ static QVector<BenchCase> buildCases(TestObject& obj)
             e.evaluate(QStringLiteral("function f(){ for(let i=0;i<%1;i++){ obj.value = 42; } } f();").arg(n));
         }, nullptr, nullptr);
 
+    // The same int property through the C++ API (QQuickJSValue::property /
+    // setProperty on the wrapper). Weight 0 on the read: the JS-side rows above
+    // already carry the property machinery; this line isolates the C++ entry.
+    add("C++ property read (int)", 0, 1000000, false,
+        [](BenchEngine& e, int n) {
+            double sink = 0;
+            for (int i = 0; i < n; ++i) sink += e.readPropOnce();
+            if (sink < 0) qDebug() << sink;   // keeps the reads from being optimized away
+        },
+        [](BenchEngine& e) { e.preparePropApi(); },
+        nullptr);
+
+    add("C++ property write (int)", 5, 1000000, false,
+        [](BenchEngine& e, int n) {
+            for (int i = 0; i < n; ++i) e.writePropOnce(i);
+        },
+        [](BenchEngine& e) { e.preparePropApi(); },
+        nullptr);
+
     add("Property write (UTF string)", 5, 200000, true,
         [](BenchEngine& e, int n) {
             e.evaluate(QStringLiteral("function f(){ const s = obj.rusName; for(let i=0;i<%1;i++){ obj.rusName = s; } } f();").arg(n));
@@ -896,6 +1040,39 @@ static QVector<BenchCase> buildCases(TestObject& obj)
         [](BenchEngine& e, int n) {
             e.evaluate(QStringLiteral("function f(){ const m = heavyObj.method39; let s=0; for(let i=0;i<%1;i++){ s+=m(i); } return s; } f();").arg(n));
         }, nullptr, nullptr);
+
+    // Method lookup through the wrapper on every call (nothing hoisted),
+    // round-robin over the 40 methods of the heavy object: the cost of the
+    // wrapper's per-object method cache as the number of cached methods grows.
+    // One op = one method call. Calibrated: V4 retains memory on every
+    // string-keyed lookup, so a fixed count would grow without bound.
+    add("QObject hot lookup (40 names)", 5, 1000000, true,
+        [](BenchEngine& e, int n) {
+            QString calls;
+            for (int i = 0; i < 40; ++i) calls += QStringLiteral(" s+=heavyObj.method%1(i);").arg(i);
+            e.evaluate(QStringLiteral("function f(){ let s=0; for(let i=0;i<%1;i+=40){%2} return s; } f();").arg(n).arg(calls));
+        }, nullptr, nullptr);
+
+    // Same-name overloads resolved per call: int / double / QString parameter,
+    // each looked up through the wrapper. One op = three calls. Calibrated for
+    // the same reason as the row above (V4 retains memory per call).
+    add("QObject overloaded dispatch (3 overloads)", 5, 1000000, true,
+        [](BenchEngine& e, int n) {
+            e.evaluate(QStringLiteral("function f(){ let s=0; for(let i=0;i<%1;i++){ s+=obj.pick(1); s+=obj.pick(1.5); s+=obj.pick('x'); } return s; } f();").arg(n));
+        }, nullptr, nullptr);
+
+    // Cold lookup: wrap a fresh 40-method object and call every method once
+    // (first access builds the method proxies). Weight 0: the per-object cost
+    // is a startup-time number, tracked for regressions only. One op = one
+    // object. Not calibrated: the calibration probes run the body before the
+    // setup, and this row needs its setup (the script function and the
+    // object holder).
+    add("QObject cold lookup (40 methods)", 0, 4000, false,
+        [](BenchEngine& e, int n) {
+            for (int i = 0; i < n; ++i) e.coldLookupOnce();
+        },
+        [](BenchEngine& e) { e.prepareManyMethods(); },
+        [](BenchEngine& e) { e.cleanupManyMethods(); });
 
     // Constructor cost, previously unmeasured. Weight 0: not part of the
     // weighted total, so the aggregate stays comparable across rounds; the
@@ -1100,13 +1277,6 @@ static EnvironmentInfo collectEnvironmentInfo()
 
 static void printFinalScore(const EnvironmentInfo& env, ResultsCollector& qtCol, ResultsCollector& quickCol)
 {
-    qDebug().noquote() << ("\n" + QString(86, '='));
-    qDebug().noquote() << env.system;
-    qDebug().noquote() << QString(86, '=');
-
-    auto padR = [](QString s, int w) { if (s.length() > w) s = s.left(w); while (s.length() < w) s += ' '; return s; };
-    auto padL = [](QString s, int w) { if (s.length() > w) s = s.right(w); while (s.length() < w) s = ' ' + s; return s; };
-
     // In solo-qt mode quickCol is empty; print the table from qtCol, with the
     // engine in its own column. Otherwise rows come from quickCol.
     const bool soloQt =
@@ -1115,13 +1285,12 @@ static void printFinalScore(const EnvironmentInfo& env, ResultsCollector& qtCol,
 #else
         false;
 #endif
-
     const QVector<BenchResult>& rowSource = soloQt ? qtCol.results() : quickCol.results();
 
-    qDebug().noquote() << padR("Test", 42) + " | " + padL("Qt V4", 10) + " | " + padL("QuickJS", 10) + " | "
-                              + padL("Ratio", 7) + " | " + padL("Weight", 6) + " | " + padR("Winner", 8);
-    qDebug().noquote() << QString(98, '-');
-
+    // Rows are collected before printing: every column gets the width of its
+    // widest cell and the rule lines span the table exactly.
+    struct Row { QString cell[6]; };
+    QVector<Row> rows;
     double qtScore = 0, quickScore = 0, totalWeight = 0, logSumQt = 0, logSumQuick = 0;
     int cnt = 0, infoCnt = 0;
 
@@ -1139,38 +1308,48 @@ static void printFinalScore(const EnvironmentInfo& env, ResultsCollector& qtCol,
         const bool informational = (qr.weight == 0);
         if (informational) ++infoCnt;
 
+        Row r;
+        r.cell[0] = qr.name;
+        r.cell[4] = QString::number(qr.weight);
+        const double qns = qr.nsPerOp();
+#ifndef SKIP_QT_BENCHMARK
         if (soloQt) {
             // Single-engine row: value in the Qt column.
             if (!informational) {
                 totalWeight += qr.weight;
-                logSumQt += std::log10(1e9 / qr.nsPerOp());
+                logSumQt += std::log10(1e9 / qns);
                 cnt++;
             }
-            qDebug().noquote() << padR(qr.name, 42) + " | " + padL(fmtPerOp(qr.nsPerOp()), 10) + " | "
-                                      + padL("N/A", 10) + " | - | "
-                                      + padL(QString::number(qr.weight), 6) + " | " + padR("-", 8);
+            r.cell[1] = fmtPerOp(qns);
+            r.cell[2] = "N/A";
+            r.cell[3] = "-";
+            r.cell[5] = "-";
+            rows.append(r);
             continue;
         }
-
-#ifndef SKIP_QT_BENCHMARK
         if (!g_runQt) {
             if (!informational) {
                 totalWeight += qr.weight;
-                logSumQuick += std::log10(1e9 / qr.nsPerOp());
+                logSumQuick += std::log10(1e9 / qns);
                 cnt++;
             }
-            qDebug().noquote() << padR(qr.name, 42) + " | " + padL("N/A", 10) + " | "
-                                      + padL(fmtPerOp(qr.nsPerOp()), 10) + " | - | "
-                                      + padL(QString::number(qr.weight), 6) + " | " + padR("-", 8);
+            r.cell[1] = "N/A";
+            r.cell[2] = fmtPerOp(qns);
+            r.cell[3] = "-";
+            r.cell[5] = "-";
+            rows.append(r);
             continue;
         }
         const BenchResult* tr = qtMap.value(qr.name, nullptr);
         if (!tr || !tr->valid) {
-            qDebug().noquote() << padR(qr.name, 42) + " | " + padL("N/A", 10) + " | " + padL("N/A", 10) + " | - | "
-                                      + padL(QString::number(qr.weight), 6) + " | " + padR("N/A", 8);
+            r.cell[1] = "N/A";
+            r.cell[2] = "N/A";
+            r.cell[3] = "-";
+            r.cell[5] = "N/A";
+            rows.append(r);
             continue;
         }
-        const double qns = qr.nsPerOp(), tns = tr->nsPerOp();
+        const double tns = tr->nsPerOp();
         if (!informational) {
             totalWeight += qr.weight;
             qtScore += qr.weight * (qns / (qns + tns));
@@ -1179,24 +1358,49 @@ static void printFinalScore(const EnvironmentInfo& env, ResultsCollector& qtCol,
             logSumQuick += std::log10(1e9 / qns);
             cnt++;
         }
-        const QString winner = (tns < qns) ? QStringLiteral("Qt V4") : QStringLiteral("QuickJS");
-        qDebug().noquote() << padR(qr.name, 42) + " | " + padL(fmtPerOp(tns), 10) + " | "
-                                  + padL(fmtPerOp(qns), 10) + " | "
-                                  + padL(QString::number(qns / tns, 'f', 2) + "x", 7) + " | "
-                                  + padL(QString::number(qr.weight), 6) + " | " + padR(winner, 8);
+        r.cell[1] = fmtPerOp(tns);
+        r.cell[2] = fmtPerOp(qns);
+        r.cell[3] = QString::number(qns / tns, 'f', 2) + "x";
+        r.cell[5] = (tns < qns) ? QStringLiteral("Qt V4") : QStringLiteral("QuickJS");
 #else
         if (!informational) {
             totalWeight += qr.weight;
-            logSumQuick += std::log10(1e9 / qr.nsPerOp());
+            logSumQuick += std::log10(1e9 / qns);
             cnt++;
         }
-        qDebug().noquote() << padR(qr.name, 42) + " | " + padL("N/A", 10) + " | "
-                                  + padL(fmtPerOp(qr.nsPerOp()), 10) + " | - | "
-                                  + padL(QString::number(qr.weight), 6) + " | " + padR("-", 8);
+        r.cell[1] = "N/A";
+        r.cell[2] = fmtPerOp(qns);
+        r.cell[3] = "-";
+        r.cell[5] = "-";
 #endif
+        rows.append(r);
     }
 
-    qDebug().noquote() << QString(86, '-');
+    const QString hdr[6] = {QStringLiteral("Test"), QStringLiteral("Qt V4"), QStringLiteral("QuickJS"),
+                            QStringLiteral("Ratio"), QStringLiteral("Weight"), QStringLiteral("Winner")};
+    qsizetype w[6];
+    for (int c = 0; c < 6; ++c) {
+        w[c] = hdr[c].length();
+        for (const Row& r : rows) w[c] = qMax(w[c], r.cell[c].length());
+    }
+    w[1] = w[2] = qMax(w[1], w[2]); // both time columns share one width
+    auto join = [&](const QString* cell) {
+        QString s;
+        for (int c = 0; c < 6; ++c) {
+            if (c) s += QStringLiteral(" | ");
+            s += (c == 0) ? cell[c].leftJustified(w[c]) : cell[c].rightJustified(w[c]);
+        }
+        return s;
+    };
+
+    const QString rule(qMax(join(hdr).length(), env.system.length()), u'=');
+    qDebug().noquote() << ("\n" + rule);
+    qDebug().noquote() << env.system;
+    qDebug().noquote() << rule;
+    qDebug().noquote() << join(hdr);
+    qDebug().noquote() << QString(rule.length(), u'-');
+    for (const Row& r : rows) qDebug().noquote() << join(r.cell);
+    qDebug().noquote() << QString(rule.length(), u'-');
     qDebug().noquote() << QString("Relative score (out of %1):").arg(totalWeight, 0, 'f', 0);
 #ifndef SKIP_QT_BENCHMARK
     if (g_runQt) qDebug().noquote() << QString("  QJSEngine (Qt V4) : %1").arg(qtScore, 0, 'f', 2);

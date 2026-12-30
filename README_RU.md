@@ -107,183 +107,213 @@
 
 ## Тесты производительности
 
-Набор тестов (02_speed) построен вокруг сценария встраивания: приложение на C++ исполняет скрипты мониторинга, передаёт через мост QObject и QVariant, повторно исполняет те же скрипты, создаёт и уничтожает движки. Взвешенная оценка поэтому измеряет «мост + смешанную нагрузку», а не «скорость чистого JavaScript»: в чистых вычислениях JIT движка V4 выигрывает на ряде задач (создание объектов 1.50–2.01x, регулярные выражения 1.25–2.80x, арифметический цикл 1.18–1.43x на Linux), тогда как интерпретатор берёт другие (числа Фибоначчи 0.64–0.76x, вызовы функций 0.53–0.90x, JSON.parse 0.54–0.77x, строковые операции 0.47–0.63x). Кэш байткода ускоряет повторный `evaluate()` той же строки в 25–50 раз (Eval warm 0.02–0.04x). Производительность зависит и от процессора: преимущество JIT растёт на быстрых ядрах с большими кэшами, интерпретатор масштабируется ровнее — на слабом процессоре (Intel i3-7100, таблица ниже) даже арифметический цикл достаётся интерпретатору (0.96x). Итог по взвешенной оценке на всех трёх машинах одинаков: QuickJSEngine быстрее на 19–29%.
+Набор тестов (02_speed) построен вокруг сценария встраивания: приложение на C++ исполняет скрипты мониторинга, передаёт через мост QObject и QVariant, повторно исполняет те же скрипты, создаёт и уничтожает движки. Взвешенная оценка поэтому измеряет «мост + смешанную нагрузку», а не «скорость чистого JavaScript»: в чистых вычислениях JIT движка V4 выигрывает на ряде задач (создание объектов 1.43–2.25x, регулярные выражения 1.39–2.50x, арифметический цикл 1.21–1.29x на Linux), тогда как интерпретатор берёт другие (числа Фибоначчи 0.63–0.75x, вызовы функций 0.56–0.90x, JSON.parse 0.54–0.80x, строковые операции 0.62–0.70x). Мост — это то, где выигрывает QuickJSEngine: вызовы методов из скриптов (inline-поиск 0.24–0.39x, hoisted 0.53–0.84x, обёртка QObject как аргумент 0.54–0.81x), поиск методов у QObject с большим числом методов (горячий 0.16–0.20x, диспатч перегрузок 0.17–0.26x), а кэш байткода ускоряет повторный `evaluate()` той же строки в 34–44 раза (Eval warm 0.02–0.03x). Оставшиеся слабые места видны в таблице: вызовы из C++ в JS (1.5–2.0x, цена одного аргумента в 2–3 раза выше, чем у V4) и конвертация QVariantMap из JS в C++ (около 3x). Производительность зависит и от процессора: преимущество JIT растёт на быстрых ядрах с большими кэшами, интерпретатор масштабируется ровнее — на слабом процессоре (Intel i3-7100, таблица ниже) даже арифметический цикл достаётся интерпретатору (0.95x). Итог по взвешенной оценке на всех трёх машинах одинаков: QuickJSEngine быстрее на 15–25%.
 
 На Orange Pi Zero (не Zero 3) (ARMv7, 512 МБ RAM) QJSEngine не смог пройти тестовый набор (измерено на прежнем наборе из 24 тестов): OOM-killer завершает процесс на тесте Promise (движок держит ~420 МБ памяти и не освобождает её до пересоздания движка). QuickJSEngine прошёл весь набор с пиковым потреблением 88 МБ и полным освобождением памяти после сборки мусора.
 
 ```text
-======================================================================================
-AMD Ryzen 7 7700 8-Core Processor, 64-bit, Calculate Linux Desktop KDE, Qt 6.11.3
-======================================================================================
-Test                                       |      Qt V4 |    QuickJS |   Ratio | Weight | Winner  
---------------------------------------------------------------------------------------------------
-Math loop                                  |    17.0 ns |    24.2 ns |   1.43x |     15 | Qt V4   
-Function call overhead                     |    43.7 ns |    39.4 ns |   0.90x |      5 | QuickJS 
-Fibonacci (fib 30)                         |  109.89 ms |   83.90 ms |   0.76x |      5 | QuickJS 
-Object creation                            |    65.0 ns |    97.4 ns |   1.50x |     10 | Qt V4   
-Array access                               |    73.8 ns |    64.4 ns |   0.87x |      5 | QuickJS 
-Regex (log-line match)                     |    1.07 us |    1.33 us |   1.25x |      5 | Qt V4   
-JSON.parse (small)                         |    1.44 us |   866.8 ns |   0.60x |      5 | QuickJS 
-JSON.stringify (small)                     |    1.78 us |    1.77 us |   0.99x |      5 | QuickJS 
-String ops (split+join)                    |    1.92 us |    1.14 us |   0.60x |      5 | QuickJS 
-C++ -> JS call                             |    26.9 ns |    53.6 ns |   1.99x |     15 | Qt V4   
-JS -> C++ method (hoisted)                 |   102.8 ns |    67.9 ns |   0.66x |     15 | QuickJS 
-JS -> C++ method (inline)                  |   332.8 ns |    88.5 ns |   0.27x |     10 | QuickJS 
-Wrapper cache (newQObject)                 |    18.0 ns |    14.4 ns |   0.80x |      5 | QuickJS 
-Identity (getChild)                        |    46.9 ns |    64.2 ns |   1.37x |      5 | Qt V4   
-Signal emit, no listeners                  |     6.6 ns |     6.6 ns |   1.00x |      2 | QuickJS 
-Signal emit, 1 JS callback                 |    63.9 ns |    45.6 ns |   0.71x |      5 | QuickJS 
-Signal emit, 3 JS callbacks                |   178.6 ns |   114.5 ns |   0.64x |      5 | QuickJS 
-Promise microtasks                         |    2.29 us |    1.17 us |   0.51x |      5 | QuickJS 
-QVariant: String JS->C++                   |    92.5 ns |    99.3 ns |   1.07x |      5 | Qt V4   
-QVariant: Map JS->C++                      |   132.2 ns |   413.6 ns |   3.13x |      5 | Qt V4   
-QVariant: List JS->C++                     |   172.2 ns |   285.9 ns |   1.66x |      5 | Qt V4   
-QVariant: String C++->JS                   |    97.6 ns |    92.5 ns |   0.95x |      5 | QuickJS 
-QVariant: Map C++->JS                      |   612.9 ns |   321.1 ns |   0.52x |      5 | QuickJS 
-QVariant: List C++->JS                     |   439.8 ns |   155.4 ns |   0.35x |      5 | QuickJS 
-QVariant: List 32 C++ -> JS                |    1.51 us |   541.9 ns |   0.36x |      5 | QuickJS 
-QVariant: StringList 16 C++ -> JS (wrap)   |   298.4 ns |   341.2 ns |   1.14x |      0 | Qt V4   
-QVariant: StringList 16 C++ -> JS consume  |    3.10 us |   921.0 ns |   0.30x |      5 | QuickJS 
-QVariant: StringList 16 JS->C++            |   308.8 ns |    1.05 us |   3.39x |      5 | Qt V4   
-Property cache                             |    60.2 ns |    51.6 ns |   0.86x |     10 | QuickJS 
-Property write (int)                       |    61.1 ns |    49.7 ns |   0.81x |      5 | QuickJS 
-Property write (UTF string)                |    82.8 ns |    75.0 ns |   0.91x |      5 | QuickJS 
-Negative cache                             |    41.7 ns |    35.8 ns |   0.86x |      5 | QuickJS 
-Eval warm (cache hit)                      |    6.35 us |   198.1 ns |   0.03x |      5 | QuickJS 
-Eval cold (compile)                        |    6.34 us |    2.29 us |   0.36x |      5 | QuickJS 
-Eval thrash (limit vs unique)              |    5.99 us |    6.46 us |   1.08x |      0 | Qt V4   
-Wrapper churn (create/delete)              |    2.37 us |    2.37 us |   1.00x |      5 | QuickJS 
-UTF property                               |    99.7 ns |    61.2 ns |   0.61x |      5 | QuickJS 
-Heavy object (property reads)              |    61.0 ns |    51.0 ns |   0.84x |     10 | QuickJS 
-Heavy object (method calls)                |    72.1 ns |    55.0 ns |   0.76x |     10 | QuickJS 
-Engine ctor+dtor                           |  440.84 us |   69.91 us |   0.16x |      0 | QuickJS 
---------------------------------------------------------------------------------------
-Relative score (out of 237):
-  QJSEngine (Qt V4) : 108.16
-  QQuickJSEngine    : 128.84
+============================================================================================
+AMD Ryzen 7 7700 8-Core Processor, 64-bit, Calculate Linux Desktop KDE, Qt 6.12.1
+============================================================================================
+Test                                      |     Qt V4 |   QuickJS | Ratio | Weight |  Winner
+--------------------------------------------------------------------------------------------
+Math loop                                 |   18.7 ns |   22.7 ns | 1.21x |     15 |   Qt V4
+Function call overhead                    |   43.9 ns |   39.5 ns | 0.90x |      5 | QuickJS
+Fibonacci (fib 30)                        | 111.89 ms |  84.47 ms | 0.75x |      5 | QuickJS
+Object creation                           |   68.3 ns |   97.5 ns | 1.43x |     10 |   Qt V4
+Array access                              |   76.0 ns |   67.4 ns | 0.89x |      5 | QuickJS
+Regex (log-line match)                    |   1.07 us |   1.49 us | 1.39x |      5 |   Qt V4
+JSON.parse (small)                        |   1.38 us |  916.9 ns | 0.67x |      5 | QuickJS
+JSON.stringify (small)                    |   1.75 us |   1.77 us | 1.01x |      5 |   Qt V4
+String ops (split+join)                   |   1.96 us |   1.21 us | 0.62x |      5 | QuickJS
+C++ -> JS call                            |   26.8 ns |   53.6 ns | 2.00x |     15 |   Qt V4
+C++ -> JS call (0 args)                   |   24.9 ns |   42.3 ns | 1.70x |      5 |   Qt V4
+C++ -> JS call (1 arg)                    |   26.2 ns |   46.9 ns | 1.79x |      5 |   Qt V4
+C++ -> JS call (5 args)                   |   33.7 ns |   76.5 ns | 2.27x |      5 |   Qt V4
+C++ -> JS call (10 args)                  |   50.5 ns |  114.4 ns | 2.26x |      5 |   Qt V4
+JS -> C++ method (hoisted)                |   84.5 ns |   70.8 ns | 0.84x |     15 | QuickJS
+JS -> C++ method (inline)                 |  312.4 ns |   98.3 ns | 0.31x |     10 | QuickJS
+Wrapper cache (newQObject)                |   18.0 ns |   17.7 ns | 0.98x |      5 | QuickJS
+Identity (getChild)                       |   45.3 ns |   65.5 ns | 1.45x |      5 |   Qt V4
+JS -> C++ method (QObject* arg)           |   72.9 ns |   59.2 ns | 0.81x |      5 | QuickJS
+Signal emit, no listeners                 |    7.1 ns |    7.1 ns | 1.00x |      2 |   Qt V4
+Signal emit, 1 JS callback                |   60.6 ns |   48.4 ns | 0.80x |      5 | QuickJS
+Signal emit, 3 JS callbacks               |  172.6 ns |  125.5 ns | 0.73x |      5 | QuickJS
+Promise microtasks                        |   2.28 us |   1.15 us | 0.51x |      5 | QuickJS
+QVariant: String JS->C++                  |   94.0 ns |   94.4 ns | 1.00x |      5 |   Qt V4
+QVariant: Map JS->C++                     |  137.0 ns |  418.4 ns | 3.05x |      5 |   Qt V4
+QVariant: List JS->C++                    |  170.5 ns |  263.3 ns | 1.54x |      5 |   Qt V4
+QVariant: String C++->JS                  |  103.8 ns |   74.8 ns | 0.72x |      5 | QuickJS
+QVariant: Map C++->JS                     |  598.2 ns |  312.7 ns | 0.52x |      5 | QuickJS
+QVariant: List C++->JS                    |  431.8 ns |  126.6 ns | 0.29x |      5 | QuickJS
+QVariant: List 32 C++ -> JS               |   1.42 us |  308.1 ns | 0.22x |      5 | QuickJS
+QVariant: StringList 16 C++ -> JS (wrap)  |  287.4 ns |  321.5 ns | 1.12x |      0 |   Qt V4
+QVariant: StringList 16 C++ -> JS consume |   3.43 us |  867.3 ns | 0.25x |      5 | QuickJS
+QVariant: StringList 16 JS->C++           |  281.5 ns |  969.2 ns | 3.44x |      5 |   Qt V4
+Property cache                            |   56.8 ns |   54.9 ns | 0.97x |     10 | QuickJS
+Property write (int)                      |   60.7 ns |   55.2 ns | 0.91x |      5 | QuickJS
+C++ property read (int)                   |  103.7 ns |   63.8 ns | 0.62x |      0 | QuickJS
+C++ property write (int)                  |  116.9 ns |   87.3 ns | 0.75x |      5 | QuickJS
+Property write (UTF string)               |   82.6 ns |   77.2 ns | 0.93x |      5 | QuickJS
+Negative cache                            |   46.1 ns |   39.4 ns | 0.86x |      5 | QuickJS
+Eval warm (cache hit)                     |   6.72 us |  199.1 ns | 0.03x |      5 | QuickJS
+Eval cold (compile)                       |   6.69 us |   2.50 us | 0.37x |      5 | QuickJS
+Eval thrash (limit vs unique)             |   6.28 us |   6.24 us | 0.99x |      0 | QuickJS
+Wrapper churn (create/delete)             |   2.38 us |   2.37 us | 1.00x |      5 | QuickJS
+UTF property                              |   94.6 ns |   67.8 ns | 0.72x |      5 | QuickJS
+Heavy object (property reads)             |   57.2 ns |   54.5 ns | 0.95x |     10 | QuickJS
+Heavy object (method calls)               |   69.3 ns |   56.8 ns | 0.82x |     10 | QuickJS
+QObject hot lookup (40 names)             |  431.6 ns |   84.9 ns | 0.20x |      5 | QuickJS
+QObject overloaded dispatch (3 overloads) |   1.59 us |  275.2 ns | 0.17x |      5 | QuickJS
+QObject cold lookup (40 methods)          |  22.10 us |   9.40 us | 0.43x |      0 | QuickJS
+Engine ctor+dtor                          | 429.74 us |  73.12 us | 0.17x |      0 | QuickJS
+--------------------------------------------------------------------------------------------
+Relative score (out of 277):
+  QJSEngine (Qt V4) : 128.72
+  QQuickJSEngine    : 148.28
   (relative score requires both engines; single-engine run)
-  (3 weight-0 row(s): informational, excluded from both aggregates)
-  Winner: QQuickJSEngine (19.11% faster)
+  (5 weight-0 row(s): informational, excluded from both aggregates)
+  Winner: QQuickJSEngine (15.20% faster)
 
 Throughput index (geometric mean of ops/sec, higher = faster):
-  QJSEngine (Qt V4) : 3456173.89
-  QQuickJSEngine    : 4535991.99
+  QJSEngine (Qt V4) : 4230356.71
+  QQuickJSEngine    : 5390252.28
 ```
 
 ```text
-==================================================================================================
-Intel(R) Xeon(R) Processor, 64-bit, Debian GNU/Linux 13 (trixie), Qt 6.12.0
-==================================================================================================
-Test                                       |      Qt V4 |    QuickJS |   Ratio | Weight | Winner  
---------------------------------------------------------------------------------------------------
-Math loop                                  |    21.5 ns |    25.5 ns |   1.18x |     15 | Qt V4   
-Function call overhead                     |    65.0 ns |    50.0 ns |   0.77x |      5 | QuickJS 
-Fibonacci (fib 30)                         |  154.76 ms |  114.99 ms |   0.74x |      5 | QuickJS 
-Object creation                            |    85.4 ns |   170.1 ns |   1.99x |     10 | Qt V4   
-Array access                               |   104.7 ns |    84.0 ns |   0.80x |      5 | QuickJS 
-Regex (log-line match)                     |    1.30 us |    1.84 us |   1.42x |      5 | Qt V4   
-JSON.parse (small)                         |    2.38 us |    1.29 us |   0.54x |      5 | QuickJS 
-JSON.stringify (small)                     |    2.13 us |    2.18 us |   1.02x |      5 | Qt V4   
-String ops (split+join)                    |    3.29 us |    1.56 us |   0.47x |      5 | QuickJS 
-C++ -> JS call                             |    31.6 ns |    62.3 ns |   1.97x |     15 | Qt V4   
-JS -> C++ method (hoisted)                 |   110.2 ns |    66.0 ns |   0.60x |     15 | QuickJS 
-JS -> C++ method (inline)                  |   303.0 ns |    88.6 ns |   0.29x |     10 | QuickJS 
-Wrapper cache (newQObject)                 |    26.1 ns |    37.6 ns |   1.44x |      5 | Qt V4   
-Identity (getChild)                        |    58.5 ns |    72.5 ns |   1.24x |      5 | Qt V4   
-Signal emit, no listeners                  |     6.7 ns |     6.8 ns |   1.01x |      2 | Qt V4   
-Signal emit, 1 JS callback                 |    84.8 ns |    66.2 ns |   0.78x |      5 | QuickJS 
-Signal emit, 3 JS callbacks                |   225.1 ns |   171.3 ns |   0.76x |      5 | QuickJS 
-Promise microtasks                         |    2.41 us |    1.65 us |   0.68x |      5 | QuickJS 
-QVariant: String JS->C++                   |   112.8 ns |   111.0 ns |   0.98x |      5 | QuickJS 
-QVariant: Map JS->C++                      |   619.3 ns |   458.0 ns |   0.74x |      5 | QuickJS 
-QVariant: List JS->C++                     |   683.2 ns |   261.8 ns |   0.38x |      5 | QuickJS 
-QVariant: String C++->JS                   |   100.9 ns |    93.9 ns |   0.93x |      5 | QuickJS 
-QVariant: Map C++->JS                      |   712.5 ns |   502.4 ns |   0.71x |      5 | QuickJS 
-QVariant: List C++->JS                     |   474.9 ns |   185.8 ns |   0.39x |      5 | QuickJS 
-QVariant: List 32 C++ -> JS                |    1.55 us |   578.5 ns |   0.37x |      5 | QuickJS 
-QVariant: StringList 16 C++ -> JS (wrap)   |   326.1 ns |   661.3 ns |   2.03x |      0 | Qt V4   
-QVariant: StringList 16 C++ -> JS consume  |    3.32 us |    1.38 us |   0.42x |      5 | QuickJS 
-QVariant: StringList 16 JS->C++            |   611.9 ns |    1.74 us |   2.85x |      5 | Qt V4   
-Property cache                             |    76.9 ns |    51.4 ns |   0.67x |     10 | QuickJS 
-Property write (int)                       |    79.6 ns |    46.9 ns |   0.59x |      5 | QuickJS 
-Property write (UTF string)                |   105.1 ns |    84.7 ns |   0.81x |      5 | QuickJS 
-Negative cache                             |    65.1 ns |    39.9 ns |   0.61x |      5 | QuickJS 
-Eval warm (cache hit)                      |    6.98 us |   247.9 ns |   0.04x |      5 | QuickJS 
-Eval cold (compile)                        |    6.98 us |    2.65 us |   0.38x |      5 | QuickJS 
-Eval thrash (limit vs unique)              |    6.98 us |    5.52 us |   0.79x |      0 | QuickJS 
-Wrapper churn (create/delete)              |    2.40 us |    2.38 us |   0.99x |      5 | QuickJS 
-UTF property                               |   122.4 ns |    77.4 ns |   0.63x |      5 | QuickJS 
-Heavy object (property reads)              |    75.6 ns |    51.3 ns |   0.68x |     10 | QuickJS 
-Heavy object (method calls)                |    85.9 ns |    52.6 ns |   0.61x |     10 | QuickJS 
-Engine ctor+dtor                           |  408.98 us |  120.14 us |   0.29x |      0 | QuickJS 
---------------------------------------------------------------------------------------
-Relative score (out of 237):
-  QJSEngine (Qt V4) : 103.29
-  QQuickJSEngine    : 133.71
+============================================================================================
+NanoPi R3S, RK3566, arm64, 64-bit, Buildroot 2026.11, Qt 6.11.3
+============================================================================================
+Test                                      |     Qt V4 |   QuickJS | Ratio | Weight |  Winner
+--------------------------------------------------------------------------------------------
+Math loop                                 |  299.1 ns |  386.2 ns | 1.29x |     15 |   Qt V4
+Function call overhead                    |  990.7 ns |  647.3 ns | 0.65x |      5 | QuickJS
+Fibonacci (fib 30)                        |    1.97 s |    1.41 s | 0.72x |      5 | QuickJS
+Object creation                           |  973.7 ns |   2.19 us | 2.25x |     10 |   Qt V4
+Array access                              |   1.27 us |   1.17 us | 0.92x |      5 | QuickJS
+Regex (log-line match)                    |  15.55 us |  28.52 us | 1.83x |      5 |   Qt V4
+JSON.parse (small)                        |  41.82 us |  22.59 us | 0.54x |      5 | QuickJS
+JSON.stringify (small)                    |  54.81 us |  48.30 us | 0.88x |      5 | QuickJS
+String ops (split+join)                   |  48.42 us |  32.86 us | 0.68x |      5 | QuickJS
+C++ -> JS call                            |  748.1 ns |   1.18 us | 1.58x |     15 |   Qt V4
+C++ -> JS call (0 args)                   |  684.9 ns |  922.4 ns | 1.35x |      5 |   Qt V4
+C++ -> JS call (1 arg)                    |  721.3 ns |   1.04 us | 1.44x |      5 |   Qt V4
+C++ -> JS call (5 args)                   |  879.9 ns |   1.51 us | 1.71x |      5 |   Qt V4
+C++ -> JS call (10 args)                  |   1.05 us |   2.09 us | 1.99x |      5 |   Qt V4
+JS -> C++ method (hoisted)                |   2.13 us |   1.42 us | 0.66x |     15 | QuickJS
+JS -> C++ method (inline)                 |   8.30 us |   2.02 us | 0.24x |     10 | QuickJS
+Wrapper cache (newQObject)                |  409.6 ns |  378.9 ns | 0.92x |      5 | QuickJS
+Identity (getChild)                       |   1.15 us |   1.21 us | 1.05x |      5 |   Qt V4
+JS -> C++ method (QObject* arg)           |   1.81 us |   1.24 us | 0.68x |      5 | QuickJS
+Signal emit, no listeners                 |  133.8 ns |  134.1 ns | 1.00x |      2 |   Qt V4
+Signal emit, 1 JS callback                |   1.68 us |   1.29 us | 0.77x |      5 | QuickJS
+Signal emit, 3 JS callbacks               |   4.36 us |   3.12 us | 0.71x |      5 | QuickJS
+Promise microtasks                        |  28.30 us |  22.85 us | 0.81x |      5 | QuickJS
+QVariant: String JS->C++                  |   2.65 us |   2.44 us | 0.92x |      5 | QuickJS
+QVariant: Map JS->C++                     |   3.23 us |  11.30 us | 3.50x |      5 |   Qt V4
+QVariant: List JS->C++                    |   5.12 us |   4.48 us | 0.88x |      5 | QuickJS
+QVariant: String C++->JS                  |   2.02 us |   1.54 us | 0.76x |      5 | QuickJS
+QVariant: Map C++->JS                     |  15.60 us |   9.03 us | 0.58x |      5 | QuickJS
+QVariant: List C++->JS                    |   8.94 us |   3.08 us | 0.34x |      5 | QuickJS
+QVariant: List 32 C++ -> JS               |  28.25 us |   6.84 us | 0.24x |      5 | QuickJS
+QVariant: StringList 16 C++ -> JS (wrap)  |   7.09 us |   6.65 us | 0.94x |      0 | QuickJS
+QVariant: StringList 16 C++ -> JS consume |  70.36 us |  17.53 us | 0.25x |      5 | QuickJS
+QVariant: StringList 16 JS->C++           |   9.83 us |  30.17 us | 3.07x |      5 |   Qt V4
+Property cache                            |   1.60 us |   1.25 us | 0.78x |     10 | QuickJS
+Property write (int)                      |   1.76 us |   1.14 us | 0.65x |      5 | QuickJS
+C++ property read (int)                   |   2.49 us |   1.78 us | 0.71x |      0 | QuickJS
+C++ property write (int)                  |   2.84 us |   2.67 us | 0.94x |      5 | QuickJS
+Property write (UTF string)               |   2.69 us |   1.96 us | 0.73x |      5 | QuickJS
+Negative cache                            |   1.38 us |  923.6 ns | 0.67x |      5 | QuickJS
+Eval warm (cache hit)                     | 239.71 us |   5.40 us | 0.02x |      5 | QuickJS
+Eval cold (compile)                       | 239.11 us |  85.62 us | 0.36x |      5 | QuickJS
+Eval thrash (limit vs unique)             | 225.45 us | 164.48 us | 0.73x |      0 | QuickJS
+Wrapper churn (create/delete)             |  46.12 us |  51.07 us | 1.11x |      5 |   Qt V4
+UTF property                              |   3.03 us |   1.66 us | 0.55x |      5 | QuickJS
+Heavy object (property reads)             |   1.58 us |   1.22 us | 0.78x |     10 | QuickJS
+Heavy object (method calls)               |   1.79 us |   1.21 us | 0.67x |     10 | QuickJS
+QObject hot lookup (40 names)             |  12.08 us |   1.93 us | 0.16x |      5 | QuickJS
+QObject overloaded dispatch (3 overloads) |  40.72 us |   6.88 us | 0.17x |      5 | QuickJS
+QObject cold lookup (40 methods)          | 655.59 us | 283.30 us | 0.43x |      0 | QuickJS
+Engine ctor+dtor                          |   6.82 ms |   1.61 ms | 0.24x |      0 | QuickJS
+--------------------------------------------------------------------------------------------
+Relative score (out of 277):
+  QJSEngine (Qt V4) : 123.24
+  QQuickJSEngine    : 153.76
   (relative score requires both engines; single-engine run)
-  (3 weight-0 row(s): informational, excluded from both aggregates)
-  Winner: QQuickJSEngine (29.46% faster)
+  (5 weight-0 row(s): informational, excluded from both aggregates)
+  Winner: QQuickJSEngine (24.77% faster)
 
 Throughput index (geometric mean of ops/sec, higher = faster):
-  QJSEngine (Qt V4) : 2604119.27
-  QQuickJSEngine    : 3703728.22
+  QJSEngine (Qt V4) : 174175.46
+  QQuickJSEngine    : 240860.12
 ```
 
 ```text
-======================================================================================
+============================================================================================
 Intel(R) Core(TM) i3-7100 CPU @ 3.90GHz, 64-bit, Windows 10 Version 22H2, Qt 6.11.2
-======================================================================================
-Test                                       |      Qt V4 |    QuickJS |   Ratio | Weight | Winner
---------------------------------------------------------------------------------------------------
-Math loop                                  |    41.2 ns |    39.5 ns |   0.96x |     15 | QuickJS
-Function call overhead                     |   112.2 ns |    59.2 ns |   0.53x |      5 | QuickJS
-Fibonacci (fib 30)                         |  212.03 ms |  136.54 ms |   0.64x |      5 | QuickJS
-Object creation                            |    77.9 ns |   156.8 ns |   2.01x |     10 | Qt V4
-Array access                               |   129.0 ns |   114.2 ns |   0.89x |      5 | QuickJS
-Regex (log-line match)                     |    1.18 us |    3.31 us |   2.80x |      5 | Qt V4
-JSON.parse (small)                         |    2.82 us |    2.16 us |   0.77x |      5 | QuickJS
-JSON.stringify (small)                     |    4.08 us |    2.99 us |   0.73x |      5 | QuickJS
-String ops (split+join)                    |    3.29 us |    2.07 us |   0.63x |      5 | QuickJS
-C++ -> JS call                             |    68.3 ns |   102.0 ns |   1.49x |     15 | Qt V4
-JS -> C++ method (hoisted)                 |   224.9 ns |   117.6 ns |   0.52x |     15 | QuickJS
-JS -> C++ method (inline)                  |   477.9 ns |   178.1 ns |   0.37x |     10 | QuickJS
-Wrapper cache (newQObject)                 |    33.5 ns |    28.8 ns |   0.86x |      5 | QuickJS
-Identity (getChild)                        |    97.6 ns |    90.0 ns |   0.92x |      5 | QuickJS
-Signal emit, no listeners                  |    14.1 ns |    15.4 ns |   1.09x |      2 | Qt V4
-Signal emit, 1 JS callback                 |   118.2 ns |   100.7 ns |   0.85x |      5 | QuickJS
-Signal emit, 3 JS callbacks                |   323.4 ns |   247.5 ns |   0.77x |      5 | QuickJS
-Promise microtasks                         |    2.11 us |    1.53 us |   0.72x |      5 | QuickJS
-QVariant: String JS->C++                   |   216.5 ns |   246.8 ns |   1.14x |      5 | Qt V4
-QVariant: Map JS->C++                      |   322.4 ns |    1.02 us |   3.16x |      5 | Qt V4
-QVariant: List JS->C++                     |   405.8 ns |   498.0 ns |   1.23x |      5 | Qt V4
-QVariant: String C++->JS                   |   150.2 ns |   161.3 ns |   1.07x |      5 | Qt V4
-QVariant: Map C++->JS                      |    1.11 us |   639.8 ns |   0.58x |      5 | QuickJS
-QVariant: List C++->JS                     |   526.3 ns |   314.9 ns |   0.60x |      5 | QuickJS
-QVariant: List 32 C++ -> JS                |    1.72 us |    1.18 us |   0.68x |      5 | QuickJS
-QVariant: StringList 16 C++ -> JS (wrap)   |   390.3 ns |   762.3 ns |   1.95x |      0 | Qt V4
-QVariant: StringList 16 C++ -> JS consume  |    4.17 us |    1.83 us |   0.44x |      5 | QuickJS
-QVariant: StringList 16 JS->C++            |   706.7 ns |    3.01 us |   4.26x |      5 | Qt V4
-Property cache                             |   155.8 ns |   113.7 ns |   0.73x |     10 | QuickJS
-Property write (int)                       |   136.0 ns |    89.7 ns |   0.66x |      5 | QuickJS
-Property write (UTF string)                |   176.3 ns |   206.0 ns |   1.17x |      5 | Qt V4
-Negative cache                             |   109.9 ns |    78.1 ns |   0.71x |      5 | QuickJS
-Eval warm (cache hit)                      |   13.91 us |   329.9 ns |   0.02x |      5 | QuickJS
-Eval cold (compile)                        |   13.81 us |    4.19 us |   0.30x |      5 | QuickJS
-Eval thrash (limit vs unique)              |   13.16 us |    9.80 us |   0.74x |      0 | QuickJS
-Wrapper churn (create/delete)              |    4.19 us |    4.80 us |   1.15x |      5 | Qt V4
-UTF property                               |   207.5 ns |   144.3 ns |   0.70x |      5 | QuickJS
-Heavy object (property reads)              |   157.1 ns |   109.2 ns |   0.70x |     10 | QuickJS
-Heavy object (method calls)                |   192.8 ns |    92.8 ns |   0.48x |     10 | QuickJS
-Engine ctor+dtor                           |  450.41 us |  177.10 us |   0.39x |      0 | QuickJS
---------------------------------------------------------------------------------------
-Relative score (out of 237):
-  QJSEngine (Qt V4) : 106.56
-  QQuickJSEngine    : 130.44
+============================================================================================
+Test                                      |     Qt V4 |   QuickJS | Ratio | Weight |  Winner
+--------------------------------------------------------------------------------------------
+Math loop                                 |   35.5 ns |   33.7 ns | 0.95x |     15 | QuickJS
+Function call overhead                    |  103.8 ns |   58.0 ns | 0.56x |      5 | QuickJS
+Fibonacci (fib 30)                        | 209.21 ms | 130.82 ms | 0.63x |      5 | QuickJS
+Object creation                           |   71.9 ns |  154.4 ns | 2.15x |     10 |   Qt V4
+Array access                              |  116.2 ns |  115.5 ns | 0.99x |      5 | QuickJS
+Regex (log-line match)                    |   1.16 us |   2.90 us | 2.50x |      5 |   Qt V4
+JSON.parse (small)                        |   2.69 us |   2.15 us | 0.80x |      5 | QuickJS
+JSON.stringify (small)                    |   4.06 us |   2.82 us | 0.69x |      5 | QuickJS
+String ops (split+join)                   |   3.29 us |   2.30 us | 0.70x |      5 | QuickJS
+C++ -> JS call                            |   63.7 ns |   93.8 ns | 1.47x |     15 |   Qt V4
+C++ -> JS call (0 args)                   |   53.0 ns |   75.1 ns | 1.42x |      5 |   Qt V4
+C++ -> JS call (1 arg)                    |   54.4 ns |   82.6 ns | 1.52x |      5 |   Qt V4
+C++ -> JS call (5 args)                   |   83.3 ns |  128.3 ns | 1.54x |      5 |   Qt V4
+C++ -> JS call (10 args)                  |  109.4 ns |  184.3 ns | 1.68x |      5 |   Qt V4
+JS -> C++ method (hoisted)                |  198.2 ns |  104.7 ns | 0.53x |     15 | QuickJS
+JS -> C++ method (inline)                 |  450.2 ns |  174.2 ns | 0.39x |     10 | QuickJS
+Wrapper cache (newQObject)                |   31.4 ns |   33.6 ns | 1.07x |      5 |   Qt V4
+Identity (getChild)                       |   96.0 ns |   98.2 ns | 1.02x |      5 |   Qt V4
+JS -> C++ method (QObject* arg)           |  168.3 ns |   90.4 ns | 0.54x |      5 | QuickJS
+Signal emit, no listeners                 |   12.4 ns |   13.0 ns | 1.04x |      2 |   Qt V4
+Signal emit, 1 JS callback                |  112.1 ns |   96.7 ns | 0.86x |      5 | QuickJS
+Signal emit, 3 JS callbacks               |  303.5 ns |  242.8 ns | 0.80x |      5 | QuickJS
+Promise microtasks                        |   2.11 us |   1.50 us | 0.71x |      5 | QuickJS
+QVariant: String JS->C++                  |  200.0 ns |  223.8 ns | 1.12x |      5 |   Qt V4
+QVariant: Map JS->C++                     |  312.6 ns |  931.3 ns | 2.98x |      5 |   Qt V4
+QVariant: List JS->C++                    |  379.5 ns |  466.0 ns | 1.23x |      5 |   Qt V4
+QVariant: String C++->JS                  |  140.3 ns |  113.6 ns | 0.81x |      5 | QuickJS
+QVariant: Map C++->JS                     |   1.03 us |  546.2 ns | 0.53x |      5 | QuickJS
+QVariant: List C++->JS                    |  519.8 ns |  410.9 ns | 0.79x |      5 | QuickJS
+QVariant: List 32 C++ -> JS               |   2.41 us |   1.26 us | 0.52x |      5 | QuickJS
+QVariant: StringList 16 C++ -> JS (wrap)  |  379.0 ns |  585.2 ns | 1.54x |      0 |   Qt V4
+QVariant: StringList 16 C++ -> JS consume |   4.09 us |   1.70 us | 0.42x |      5 | QuickJS
+QVariant: StringList 16 JS->C++           |  689.4 ns |   3.27 us | 4.74x |      5 |   Qt V4
+Property cache                            |  145.7 ns |  107.2 ns | 0.74x |     10 | QuickJS
+Property write (int)                      |  136.1 ns |   83.5 ns | 0.61x |      5 | QuickJS
+C++ property read (int)                   |  168.2 ns |  121.6 ns | 0.72x |      0 | QuickJS
+C++ property write (int)                  |  181.6 ns |  149.1 ns | 0.82x |      5 | QuickJS
+Property write (UTF string)               |  177.0 ns |  197.4 ns | 1.12x |      5 |   Qt V4
+Negative cache                            |  103.4 ns |   73.9 ns | 0.71x |      5 | QuickJS
+Eval warm (cache hit)                     |  13.31 us |  343.0 ns | 0.03x |      5 | QuickJS
+Eval cold (compile)                       |  13.31 us |   4.47 us | 0.34x |      5 | QuickJS
+Eval thrash (limit vs unique)             |  12.82 us |   9.83 us | 0.77x |      0 | QuickJS
+Wrapper churn (create/delete)             |   3.54 us |   4.56 us | 1.29x |      5 |   Qt V4
+UTF property                              |  205.4 ns |  129.2 ns | 0.63x |      5 | QuickJS
+Heavy object (property reads)             |  146.1 ns |  106.1 ns | 0.73x |     10 | QuickJS
+Heavy object (method calls)               |  170.3 ns |  100.1 ns | 0.59x |     10 | QuickJS
+QObject hot lookup (40 names)             |  757.7 ns |  149.5 ns | 0.20x |      5 | QuickJS
+QObject overloaded dispatch (3 overloads) |   2.29 us |  601.2 ns | 0.26x |      5 | QuickJS
+QObject cold lookup (40 methods)          |  43.58 us |  24.56 us | 0.56x |      0 | QuickJS
+Engine ctor+dtor                          | 445.24 us | 147.72 us | 0.33x |      0 | QuickJS
+--------------------------------------------------------------------------------------------
+Relative score (out of 277):
+  QJSEngine (Qt V4) : 125.39
+  QQuickJSEngine    : 151.61
   (relative score requires both engines; single-engine run)
-  (3 weight-0 row(s): informational, excluded from both aggregates)
-  Winner: QQuickJSEngine (22.40% faster)
+  (5 weight-0 row(s): informational, excluded from both aggregates)
+  Winner: QQuickJSEngine (20.90% faster)
 
 Throughput index (geometric mean of ops/sec, higher = faster):
-  QJSEngine (Qt V4) : 1806546.04
-  QQuickJSEngine    : 2311550.67
+  QJSEngine (Qt V4) : 2278372.24
+  QQuickJSEngine    : 2889466.69
 ```

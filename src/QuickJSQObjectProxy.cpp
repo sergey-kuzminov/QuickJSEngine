@@ -245,15 +245,14 @@ JSValue QuickJSQObjectProxy::createMethodProxy(QQuickJSEngine* engine, JSContext
 
     // Collect every same-name overload in metaobject order (the cache entry
     // remembers only the first; the invoke path selects among all of them
-    // like V4). moc lists the full signature before the default-argument
+    // like V4). The class cache lists the same-name method indices once per
+    // metaobject. moc lists the full signature before the default-argument
     // truncated synthetic entries it generates.
     const QMetaObject* meta = data->obj->metaObject();
     QMetaMethod m = meta->method(entry.index);
     proxyData->methodName = m.name();
-    for (int i = 0; i < meta->methodCount(); ++i) {
+    for (int i : data->metaCache->overloadIndices.value(prop)) {
         QMetaMethod mm = meta->method(i);
-        if (mm.access() == QMetaMethod::Private) continue;
-        if (mm.name() != proxyData->methodName) continue;
         const int pc = mm.parameterCount();
         if (pc > 255) {
             // Same ceiling as the meta-cache build: paramCount is a uint8_t
@@ -979,7 +978,72 @@ int argConversionCost(int paramType, JSValueConst v)
     if (paramType == qMetaTypeId<QQuickJSValue>()) return 0;
     return 2;  // anything else: the generic conversion decides later
 }
+
+// The "length" step of the array conversion, as variantFromJSObject() performs
+// it: one read, a throwing read counts as 0. False (after the limit warning)
+// for a length over the conversion limit.
+bool readArrayLength(JSContext* ctx, JSValueConst arr, JSAtom lengthAtom, uint32_t* len)
+{
+    *len = 0;
+    ScopedJSValue lengthVal(ctx, JS_GetProperty(ctx, arr, lengthAtom));
+    if (JS_ToUint32(ctx, len, lengthVal.value()) < 0) {
+        clearPendingException(ctx);
+        *len = 0;
+    }
+    if (*len > QuickJSConvert::MaxArrayConversionLength) {
+        qWarning(QuickJSConvert::ArrayLengthLimitWarning, *len, QuickJSConvert::MaxArrayConversionLength);
+        return false;
+    }
+    return true;
+}
+
+// A failed element read, as variantFromJSObject() handles it: warn, drop the
+// pending exception and yield the invalid element.
+QVariant arrayElementReadFailed(JSContext* ctx)
+{
+    qWarning(QuickJSConvert::ArrayElementReadWarning);
+    clearPendingException(ctx);
+    return QVariant();
+}
+
 } // namespace
+
+// Deliberately out of line: js_method_invoke runs on every method call, and
+// this loop with its diagnostics must not inflate the code footprint of the
+// other argument conversions inlined there (register pressure and layout
+// measurably affect them).
+Q_NEVER_INLINE bool QuickJSQObjectProxy::stringListFromArray(QQuickJSEngine* engine, JSContext* ctx, JSValueConst arr, QVariant* out)
+{
+    // Mirrors the generic path (toVariant -> variantFromJSObject -> convert)
+    // step by step, so the two are observably identical: one length read,
+    // elements read in index order with the array itself on the cycle stack,
+    // a throwing element read warned about and turned into an invalid element.
+    // String elements are copied straight over; every other element takes the
+    // generic conversion, and QVariant::toString() is exactly what
+    // QVariant::convert() applies to each element of the list.
+    uint32_t len = 0;
+    if (!readArrayLength(ctx, arr, engine->m_atoms.length, &len)) return false;
+    // The anchor a depth-0 toVariant() entry would record for the nested
+    // conversions below (used on unknown-floor platforms only).
+    engine->m_conversionAnchorSp = currentStackPointer();
+    JSVisitedStack visited;
+    visited.push(JS_VALUE_GET_PTR(arr));
+
+    QStringList list;
+    list.reserve(qMin<uint32_t>(len, 16384));
+    for (uint32_t k = 0; k < len; ++k) {
+        ScopedJSValue item(ctx, JS_GetPropertyUint32(ctx, arr, k));
+        if (JS_IsException(item.value())) {
+            list.append(arrayElementReadFailed(ctx).toString());
+        } else if (JS_IsString(item.value())) {
+            list.append(QuickJSConvert::jsToQString(ctx, item.value()));
+        } else {
+            list.append(engine->toVariantImpl(item.value(), visited, 1, QQuickJSValue::ConvertJSObjects).toString());
+        }
+    }
+    *out = QVariant::fromValue(std::move(list));
+    return true;
+}
 
 JSValue QuickJSQObjectProxy::js_method_invoke(JSContext* ctx, JSValueConst func_obj, JSValueConst this_val, int argc, JSValueConst* argv, int flags) {
     Q_UNUSED(this_val);
@@ -1132,8 +1196,18 @@ JSValue QuickJSQObjectProxy::js_method_invoke(JSContext* ctx, JSValueConst func_
                     args[i+1] = &nativeArgs[i].ba;
                     converted = true;
                 } else if (expectedType == QMetaType::QObjectStar) {
-                    QVariant v = engine->toVariant(argv[i]);
-                    if (v.canConvert<QObject*>()) { nativeArgs[i].obj = v.value<QObject*>(); args[i+1] = &nativeArgs[i].obj; converted = true; }
+                    // A live wrapper is the pointer itself - what the generic
+                    // route below yields through toVariant(); dead wrappers
+                    // and every other value keep that route.
+                    auto wrapper = static_cast<JSQObjectData*>(JS_GetOpaque(argv[i], engine->m_qobjectClassID));
+                    if (wrapper && !wrapper->obj.isNull()) {
+                        nativeArgs[i].obj = wrapper->obj.data();
+                        args[i+1] = &nativeArgs[i].obj;
+                        converted = true;
+                    } else {
+                        QVariant v = engine->toVariant(argv[i]);
+                        if (v.canConvert<QObject*>()) { nativeArgs[i].obj = v.value<QObject*>(); args[i+1] = &nativeArgs[i].obj; converted = true; }
+                    }
                 }
                 else if (expectedType == qMetaTypeId<QQuickJSValue>()) {
                     varArgs[i] = QVariant::fromValue(QQuickJSValue(engine, JS_DupValue(ctx, argv[i]), true));
@@ -1143,11 +1217,17 @@ JSValue QuickJSQObjectProxy::js_method_invoke(JSContext* ctx, JSValueConst func_
             }
 
             if (!converted) {
-                if (expectedType == QMetaType::UnknownType) {
+                // Direct JS array -> QStringList, without the QVariantList +
+                // QVariant::convert round trip of the generic conversion
+                // below. Kept out of the fast chain above so that chain's
+                // code layout (hot for every method call) stays unchanged.
+                if (expectedType == QMetaType::QStringList && JS_IsArray(argv[i])) {
+                    if (!stringListFromArray(engine, ctx, argv[i], &varArgs[i])) {
+                        return JS_ThrowTypeError(ctx, "Argument %d for method '%s' has incompatible type", i + 1, data->methodName.constData());
+                    }
+                } else if (expectedType == QMetaType::UnknownType) {
                     return JS_ThrowTypeError(ctx, "Argument %d for method '%s' has unregistered type", i + 1, data->methodName.constData());
-                }
-
-                if (expectedType == QMetaType::QVariant) {
+                } else if (expectedType == QMetaType::QVariant) {
                     varArgs[i] = engine->toVariant(argv[i]);
                 } else if ((expectedType == QMetaType::QDate || expectedType == QMetaType::QTime
                             || expectedType == QMetaType::QDateTime)

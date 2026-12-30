@@ -30,6 +30,10 @@ public:
     static int qobject_get_own_property_names(JSContext* ctx, JSPropertyEnum** ptab, uint32_t* plen, JSValueConst obj);
     static int qobject_set_property(JSContext* ctx, JSValueConst this_obj, JSAtom prop, JSValueConst val, JSValueConst receiver, int flags);
     static JSValue js_method_invoke(JSContext* ctx, JSValueConst func_obj, JSValueConst this_val, int argc, JSValueConst* argv, int flags);
+    // Argument fast path of js_method_invoke: a JS array converted to a
+    // QVariant holding the QStringList. Returns false when the array exceeds
+    // the conversion limit; the caller then reports an incompatible argument.
+    static bool stringListFromArray(QQuickJSEngine* engine, JSContext* ctx, JSValueConst arr, QVariant* out);
     static int qobject_delete_property(JSContext* ctx, JSValueConst obj, JSAtom prop);
 };
 

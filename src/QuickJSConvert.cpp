@@ -205,9 +205,8 @@ QVariant QuickJSConvert::variantFromJSObject(QQuickJSEngine* engine, JSContext* 
             len = 0;
         }
 
-        constexpr uint32_t MaxArrayConversionLength = 1000000;
         if (len > MaxArrayConversionLength) {
-            qWarning("QQuickJSEngine: Array conversion length %u exceeds limit %u, returning empty QVariant", len, MaxArrayConversionLength);
+            qWarning(ArrayLengthLimitWarning, len, MaxArrayConversionLength);
             return QVariant();
         }
 
@@ -216,7 +215,7 @@ QVariant QuickJSConvert::variantFromJSObject(QQuickJSEngine* engine, JSContext* 
         for (uint32_t i = 0; i < len; ++i) {
             ScopedJSValue item(ctx, JS_GetPropertyUint32(ctx, val, i));
             if (JS_IsException(item.value())) {
-                qWarning("QQuickJSEngine: Exception thrown while reading array property, returning invalid QVariant");
+                qWarning(ArrayElementReadWarning);
                 clearPendingException(ctx);
                 list.append(QVariant());
             } else {

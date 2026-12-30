@@ -1186,6 +1186,16 @@ JSMetaObjectCache* QQuickJSEngine::metaObjectCacheFor(const QMetaObject* meta) {
         const QByteArray name = m.name();
         JSAtom atom = atomFromUtf8(m_ctx, name);
         if (atom == JS_ATOM_NULL) { JS_ThrowOutOfMemory(m_ctx); return nullptr; }
+        // Recorded for every non-private method, before the first-of-name
+        // and parameter-limit skips below: a method proxy lists all same-name
+        // overloads, including the ones the entry itself skips.
+        try {
+            cache->overloadIndices[atom].append(i);
+        } catch (...) {
+            JS_FreeAtom(m_ctx, atom);
+            JS_ThrowOutOfMemory(m_ctx);
+            return nullptr;
+        }
         if (cache->contains(atom)) { JS_FreeAtom(m_ctx, atom); continue; }
 
         bool ownedByHash = false;

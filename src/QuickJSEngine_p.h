@@ -245,6 +245,18 @@ private:
     JSValue m_val;
 };
 
+// Same effect as JS_DupValue / JS_FreeValue, minus the cross-TU call for
+// primitives: JS_VALUE_HAS_REF_COUNT is the exact predicate both engine
+// functions apply before touching a refcount, so an int, bool, null,
+// undefined or float64 value is copied or dropped without a call.
+[[nodiscard]] inline JSValue jsDupValueInline(JSContext* ctx, JSValue v) noexcept {
+    return JS_VALUE_HAS_REF_COUNT(v) ? JS_DupValue(ctx, v) : v;
+}
+
+inline void jsFreeValueInline(JSContext* ctx, JSValue v) noexcept {
+    if (JS_VALUE_HAS_REF_COUNT(v)) JS_FreeValue(ctx, v);
+}
+
 // Frees every JSValue in the viewed array on destruction.
 class ScopedJSValueArray {
 public:
@@ -252,7 +264,7 @@ public:
         : m_ctx(ctx), m_values(values) {}
 
     ~ScopedJSValueArray() {
-        for (JSValue v : m_values) JS_FreeValue(m_ctx, v);
+        for (JSValue v : m_values) jsFreeValueInline(m_ctx, v);
     }
 
     Q_DISABLE_COPY(ScopedJSValueArray)
@@ -283,6 +295,31 @@ private:
     if (str.isEmpty()) return JS_NewStringLen(ctx, "", 0);
     return JS_NewStringUTF16(ctx, reinterpret_cast<const uint16_t*>(str.utf16()),
                              static_cast<size_t>(str.size()));
+}
+
+// Exact-type conversion for the variants that never recurse (scalars and
+// QString), without the depth/stack bookkeeping of toJSValueImpl(). The
+// payloads are read through constData() like the container cases of the
+// generic ladder: the case guarantees the exact stored type, while the
+// QVariant accessors cost a call into Qt (plus a COW copy for the string).
+// False = any other variant, an invalid one included.
+[[nodiscard]] inline bool scalarVariantToJS(JSContext* ctx, const QVariant& var, JSValue* out) {
+    switch (var.typeId()) {
+    case QMetaType::Bool:
+        *out = JS_NewBool(ctx, *static_cast<const bool*>(var.constData()));
+        return true;
+    case QMetaType::Int:
+        *out = JS_NewInt32(ctx, *static_cast<const int*>(var.constData()));
+        return true;
+    case QMetaType::Double:
+        *out = JS_NewFloat64(ctx, *static_cast<const double*>(var.constData()));
+        return true;
+    case QMetaType::QString:
+        *out = qStringToJS(ctx, *static_cast<const QString*>(var.constData()));
+        return true;
+    default:
+        return false;
+    }
 }
 
 [[nodiscard]] inline JSAtom atomFromUtf8(JSContext* ctx, QByteArrayView bytes) {
@@ -385,6 +422,11 @@ struct JSMetaObjectCache {
     // metaobjects can be freed while the cache entry survives).
     QByteArray className;
     QHash<JSAtom, MetaCacheEntry> entries;
+    // Method-name atom -> indices of every non-private same-name method, in
+    // metaobject order. A method proxy takes its overloads from this list
+    // instead of scanning the whole metaobject per wrapper. The keys are the
+    // entries' atoms and hold no reference of their own.
+    QHash<JSAtom, QList<int>> overloadIndices;
     QList<JSAtom> propertyAtoms;
     QList<JSAtom> methodAtoms;
 

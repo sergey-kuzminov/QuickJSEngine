@@ -107,6 +107,20 @@ public:
         return l;
     }
 
+    // QStringList argument coverage: echoes the list and records every call.
+    Q_INVOKABLE QStringList takeList(QStringList l) { ++m_listCalls; m_lastList = l; return l; }
+    int m_listCalls = 0;
+    QStringList m_lastList;
+
+    // QObject* argument coverage: names the object it received.
+    Q_INVOKABLE QString who(QObject* o) {
+        ++m_whoCalls;
+        if (!o) return QStringLiteral("null");
+        if (o == this) return QStringLiteral("self");
+        return o->objectName().isEmpty() ? QStringLiteral("unnamed") : o->objectName();
+    }
+    int m_whoCalls = 0;
+
     // Argument-count and overload-selection coverage (V4 parity): no
     // defaults (missing arguments must throw), C++ defaults (moc emits
     // truncated synthetic signatures), and a same-name int/QString
@@ -1434,6 +1448,168 @@ static void runAllTests(const bool runDangerous) {
         TEST_RESULT("QHash<QString, int> to JS Object", resIntHash.isObject() && resIntHash.property("a").toInt() == 1, "Failed");
 
         obj->deleteLater();
+    }
+
+    // QStringList argument fast path (JS array -> QStringList without the
+    // QVariantList round trip): element access and failure outcomes must
+    // equal the generic conversion path.
+    {
+        QQuickJSEngine qEng;
+        TestObject listObj;
+        qEng.globalObject().setProperty(QStringLiteral("obj"), qEng.newQObject(&listObj));
+
+        // Every element is read exactly once, in index order.
+        {
+            QQuickJSValue r = qEng.evaluate(QStringLiteral(
+                "var hits = ''; var a = ['x', 'y'];"
+                "Object.defineProperty(a, '1', { get: function(){ hits += 'g'; return 'c'; } });"
+                "var r = obj.takeList(a); hits + '|' + r.join(',') + '|' + (a[1] === 'c');"));
+            TEST_RESULT("Arg fast path: QStringList elements read once",
+                        !r.isError() && r.toString() == QStringLiteral("g|x,c|true")
+                            && listObj.m_listCalls == 1
+                            && listObj.m_lastList == (QStringList{QStringLiteral("x"), QStringLiteral("c")}),
+                        QStringLiteral("calls=%1 result: %2").arg(listObj.m_listCalls).arg(r.toString()));
+        }
+        // A throwing element getter warns and leaves an empty element; the
+        // method is still called.
+        {
+            QQuickJSValue r;
+            {
+                WarningCaptureGuard guard;
+                r = qEng.evaluate(QStringLiteral(
+                "var a = ['x', 'y', 'z'];"
+                "Object.defineProperty(a, '1', { get: function(){ throw new RangeError('getter-boom'); } });"
+                "obj.takeList(a).join(',');"));
+            }
+            TEST_RESULT("Arg fast path: throwing element getter warns and yields an empty element",
+                        !r.isError() && r.toString() == QStringLiteral("x,,z")
+                            && listObj.m_lastList.size() == 3 && g_capturedWarnings.size() == 1
+                            && g_capturedWarnings.first().contains(QLatin1String("Exception thrown while reading array property")),
+                        QStringLiteral("calls=%1 warnings=%2 result: %3")
+                            .arg(listObj.m_listCalls).arg(g_capturedWarnings.size()).arg(r.toString()));
+        }
+        // Over the conversion limit: the same TypeError as the generic path,
+        // and the method is not called.
+        {
+            const int callsBefore = listObj.m_listCalls;
+            QQuickJSValue r;
+            {
+                WarningCaptureGuard guard;
+                r = qEng.evaluate(QStringLiteral(
+                "var a = []; a.length = 1000001; var out;"
+                "try { obj.takeList(a); out = 'called'; }"
+                "catch (e) { out = e instanceof TypeError ? 'typeerror' : 'other'; } out;"));
+            }
+            TEST_RESULT("Arg fast path: array over the conversion limit is a TypeError",
+                        !r.isError() && r.toString() == QStringLiteral("typeerror")
+                            && listObj.m_listCalls == callsBefore,
+                        QStringLiteral("calls=%1 result: %2").arg(listObj.m_listCalls).arg(r.toString()));
+        }
+        // A cyclic element follows the generic cycle handling (invalid
+        // element, no exception).
+        {
+            QQuickJSValue r;
+            {
+                WarningCaptureGuard guard;
+                r = qEng.evaluate(QStringLiteral("var a = ['x']; a[1] = a; obj.takeList(a).length;"));
+            }
+            TEST_RESULT("Arg fast path: cyclic element converts like the generic path",
+                        !r.isError() && r.toInt() == 2 && listObj.m_lastList.size() == 2
+                            && listObj.m_lastList.at(0) == QLatin1String("x") && listObj.m_lastList.at(1).isEmpty(),
+                        QStringLiteral("size=%1 result: %2").arg(listObj.m_lastList.size()).arg(r.toString()));
+        }
+    }
+
+    // QObject* argument fast path: a live wrapper hands over its pointer
+    // without the toVariant() route; everything else keeps that route with
+    // its refusals, warnings and call counts unchanged.
+    {
+        QQuickJSEngine qEng;
+        TestObject qobjTarget;
+        QObject other;
+        other.setObjectName(QStringLiteral("other"));
+        auto* doomed = new QObject;
+        qEng.globalObject().setProperty(QStringLiteral("obj"), qEng.newQObject(&qobjTarget));
+        qEng.globalObject().setProperty(QStringLiteral("other"), qEng.newQObject(&other));
+        qEng.globalObject().setProperty(QStringLiteral("doomed"), qEng.newQObject(doomed));
+        {
+            const QQuickJSValue r = qEng.evaluate(QStringLiteral(
+                "[obj.who(obj), obj.who(other), obj.who(doomed)].join('|');"));
+            TEST_RESULT("Arg fast path: QObject* from a live wrapper",
+                        !r.isError() && r.toString() == QStringLiteral("self|other|unnamed") && qobjTarget.m_whoCalls == 3,
+                        QStringLiteral("calls=%1 result: %2").arg(qobjTarget.m_whoCalls).arg(r.toString()));
+        }
+        // Not a live wrapper: the generic route refuses with the same
+        // TypeError and the method is not called.
+        {
+            const int callsBefore = qobjTarget.m_whoCalls;
+            QQuickJSValue r;
+            {
+                WarningCaptureGuard guard;
+                r = qEng.evaluate(QStringLiteral(
+                    "var out = '';"
+                    "function t(v) { try { obj.who(v); out += 'called'; } catch (e) { out += (e instanceof TypeError ? 'T' : 'o') + (String(e).indexOf('incompatible type') >= 0) + '|'; } }"
+                    "t({}); t(null); t(undefined); out;"));
+            }
+            TEST_RESULT("Arg fast path: QObject* non-wrappers keep the generic refusal",
+                        !r.isError() && r.toString() == QStringLiteral("Ttrue|Ttrue|Ttrue|")
+                            && qobjTarget.m_whoCalls == callsBefore,
+                        QStringLiteral("calls=%1 result: %2").arg(qobjTarget.m_whoCalls).arg(r.toString()));
+        }
+        // A wrapper whose object is gone takes the generic route too: the
+        // lookup warnings and the TypeError are the ones from before the fast
+        // path.
+        {
+            const int callsBefore = qobjTarget.m_whoCalls;
+            delete doomed;
+            QQuickJSValue r;
+            {
+                WarningCaptureGuard guard;
+                r = qEng.evaluate(QStringLiteral(
+                    "try { obj.who(doomed); 'called'; } catch (e) { e instanceof TypeError ? 'typeerror' : 'other'; }"));
+            }
+            TEST_RESULT("Arg fast path: QObject* dead wrapper keeps the generic route",
+                        !r.isError() && r.toString() == QStringLiteral("typeerror")
+                            && qobjTarget.m_whoCalls == callsBefore && g_capturedWarnings.size() == 2
+                            && g_capturedWarnings.first().contains(QLatin1String("Failed to get property names")),
+                        QStringLiteral("calls=%1 warnings=%2 result: %3")
+                            .arg(qobjTarget.m_whoCalls).arg(g_capturedWarnings.size()).arg(r.toString()));
+        }
+    }
+
+    // toJSValue() scalar/string fast path: exact payloads for Bool/Int/Double/
+    // QString, a null QString as an empty string, an invalid variant as
+    // undefined; the conversion depth cap still precedes the fast path.
+    {
+        QQuickJSEngine qEng;
+        qEng.setProperty(QStringLiteral("sb"), QVariant(true));
+        qEng.setProperty(QStringLiteral("si"), QVariant(-5));
+        qEng.setProperty(QStringLiteral("sd"), QVariant(2.5));
+        qEng.setProperty(QStringLiteral("ss"), QVariant(QString::fromUtf8("a\0b", 3)));
+        qEng.setProperty(QStringLiteral("sn"), QVariant(QString()));
+        qEng.setProperty(QStringLiteral("su"), QVariant());
+        const QQuickJSValue r = qEng.evaluate(QStringLiteral(
+            "sb === true && si === -5 && sd === 2.5 && ss === 'a\\0b' && ss.length === 3 && sn === '' && su === undefined"));
+        TEST_RESULT("Convert: scalar fast path exact", !r.isError() && r.toBool(),
+                    QStringLiteral("result: %1").arg(r.toString()));
+
+        QQuickJSValue fn = qEng.evaluate(QStringLiteral("(function(a, b, c, d) { return [a, b, c, d].join('|'); })"));
+        const QString s = fn.call(QVariantList{QVariant(true), QVariant(3), QVariant(2.5), QVariant(QStringLiteral("s"))}).toString();
+        TEST_RESULT("Convert: call(QVariantList) scalar fast path", s == QStringLiteral("true|3|2.5|s"),
+                    QStringLiteral("result: %1").arg(s));
+
+        auto nested = [](int levels) {
+            QVariant v(7);
+            for (int i = 0; i < levels; ++i) v = QVariantList{v};
+            return v;
+        };
+        const bool ok64 = QQuickJSValue(&qEng, qEng.toJSValue(nested(64)), true).isArray();
+        qEng.toJSValue(nested(65));
+        const QQuickJSValue err = qEng.catchError();
+        TEST_RESULT("Convert: scalar fast path keeps the depth cap",
+                    ok64 && err.isError() && err.errorType() == QQuickJSValue::RangeError
+                        && err.toString().contains(QLatin1String("nesting")),
+                    QStringLiteral("ok64=%1 error: %2").arg(ok64).arg(err.toString()));
     }
 
     // Conversion fast paths: exotic JS objects are refused; exact types for

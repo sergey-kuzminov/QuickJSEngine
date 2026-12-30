@@ -583,7 +583,7 @@ QQuickJSValue QQuickJSValue::call(const QList<QQuickJSValue>& args, const QQuick
     ScopedJSValueArray guard(c, jsArgs);
 
     for (int i = 0; i < argc; ++i) {
-        jsArgs[i] = JS_DupValue(c, args[i].jsVal());
+        jsArgs[i] = jsDupValueInline(c, args[i].jsVal());
     }
 
     return executeJsCall(jsEngine, c, m_val, jsArgs.data(), argc, thisObj, false);
@@ -1140,7 +1140,7 @@ QQuickJSValue QQuickJSValue::callAsConstructor(const QList<QQuickJSValue>& args)
     ScopedJSValueArray guard(c, jsArgs);
 
     for (int i = 0; i < argc; ++i) {
-        jsArgs[i] = JS_DupValue(c, args[i].jsVal());
+        jsArgs[i] = jsDupValueInline(c, args[i].jsVal());
     }
 
     return executeJsCall(jsEngine, c, m_val, jsArgs.data(), argc, *this, true);

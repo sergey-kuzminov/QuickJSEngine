@@ -42,6 +42,8 @@ constexpr size_t kVariantStackReserve = 96 * 1024;
 
 JSValue QQuickJSEngine::toJSValue(const QVariant& var) {
     ensureEngineThread();
+    JSValue fast;
+    if (scalarVariantToJS(m_ctx, var, &fast)) return fast;
     return toJSValueImpl(var, 0);
 }
 
@@ -51,6 +53,12 @@ JSValue QQuickJSEngine::toJSValueImpl(const QVariant& var, int depth) {
     if (depth > MaxVariantConversionDepth) {
         JS_ThrowRangeError(m_ctx, "Variant nesting too deep");
         return JS_EXCEPTION;
+    }
+
+    // Scalars and strings never recurse: no stack bookkeeping for them.
+    {
+        JSValue fast;
+        if (scalarVariantToJS(m_ctx, var, &fast)) return fast;
     }
 
     // C++ recursion guard for the C++-to-JS direction, symmetric with the
@@ -86,10 +94,10 @@ JSValue QQuickJSEngine::toJSValueImpl(const QVariant& var, int depth) {
     if (!var.isValid()) return JS_UNDEFINED;
 
     // Never-null types first: numeric, bool, pointer and container variants are
-    // never null, so they skip the isNull() call and the enum-type lookup.
+    // never null, so they skip the isNull() call and the enum-type lookup
+    // (Bool, Int, Double and QString already left through scalarVariantToJS()).
     switch (var.userType()) {
-    case QMetaType::Bool: return JS_NewBool(m_ctx, var.toBool());
-    case QMetaType::Int: case QMetaType::Short: case QMetaType::SChar: case QMetaType::Char:
+    case QMetaType::Short: case QMetaType::SChar: case QMetaType::Char:
         return JS_NewInt32(m_ctx, var.toInt());
     case QMetaType::Long: case QMetaType::LongLong:
         return QuickJSConvert::int64ToJS(m_ctx, var.toLongLong());
@@ -100,7 +108,7 @@ JSValue QQuickJSEngine::toJSValueImpl(const QVariant& var, int depth) {
     }
     case QMetaType::ULong: case QMetaType::ULongLong:
         return QuickJSConvert::uint64ToJS(m_ctx, var.toULongLong());
-    case QMetaType::Double: case QMetaType::Float: return JS_NewFloat64(m_ctx, var.toDouble());
+    case QMetaType::Float: return JS_NewFloat64(m_ctx, var.toDouble());
     case QMetaType::QStringList:
         return QuickJSConvert::stringListToJSArray(this, m_ctx, static_cast<const QStringList*>(var.constData()));
     case QMetaType::QObjectStar:
@@ -134,8 +142,6 @@ JSValue QQuickJSEngine::toJSValueImpl(const QVariant& var, int depth) {
     // COW copy of the scalar on every conversion - the container
     // switch above already reads its payloads this way.
     switch (var.userType()) {
-    case QMetaType::QString:
-        return qStringToJS(m_ctx, *static_cast<const QString*>(var.constData()));
     case QMetaType::QChar:
         return qStringToJS(m_ctx, QString(*static_cast<const QChar*>(var.constData())));
     case QMetaType::QByteArray:
@@ -154,11 +160,11 @@ JSValue QQuickJSEngine::toJSValueImpl(const QVariant& var, int depth) {
     }
 
     // Null-capable value types left after the specific cases above (a null
-    // QString/QByteArray already converted to an EMPTY string, like V4 -
-    // probed against live Qt 6.12; an invalid QDateTime/QDate/QTime became
-    // an Invalid Date through its own case): V4 has no remaining null
-    // semantic for them, but JS_NULL keeps the historical contract for any
-    // exotic null-capable metatype instead of an undefined.
+    // QString through scalarVariantToJS, a null QByteArray through the switch
+    // above: EMPTY string, like V4 - probed against live Qt 6.12; an invalid
+    // QDateTime/QDate/QTime became an Invalid Date through its own case): V4
+    // has no remaining null semantic for them, but JS_NULL keeps the historical
+    // contract for any exotic null-capable metatype instead of an undefined.
     if (var.isNull()) return JS_NULL;
 
     if (var.userType() == qMetaTypeId<QQuickJSValue>()) {

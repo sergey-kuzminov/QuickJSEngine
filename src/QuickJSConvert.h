@@ -54,6 +54,16 @@ public:
                                         JSClassID qobjectClassID, JSClassID objectClassID,
                                         JSVisitedStack& visited, int depth,
                                         QQuickJSValue::ObjectConversionBehavior behavior);
+
+    // Limit and diagnostics of the JS-array-to-QVariant conversion, shared by
+    // variantFromJSObject() and the QStringList argument fast path
+    // (QuickJSQObjectProxy::stringListFromArray) so they cannot drift.
+    static constexpr uint32_t MaxArrayConversionLength = 1000000;
+    static constexpr char ArrayLengthLimitWarning[] =
+        "QQuickJSEngine: Array conversion length %u exceeds limit %u, returning empty QVariant";
+    static constexpr char ArrayElementReadWarning[] =
+        "QQuickJSEngine: Exception thrown while reading array property, returning invalid QVariant";
+
     static JSAtom cachedStringAtom(QQuickJSEngine* engine, JSContext* ctx, const QString& key);
     static JSValue mapToJSObject(QQuickJSEngine* engine, JSContext* ctx, const QVariantMap* mapPtr, int depth);
     static JSValue hashToJSObject(QQuickJSEngine* engine, JSContext* ctx, const QVariantHash* hashPtr, int depth);
