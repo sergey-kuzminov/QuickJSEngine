@@ -349,6 +349,7 @@ QQuickJSEngine::QQuickJSEngine(QObject* parent) : QObject(parent),
     // reanchorStackGuard()) anchored at the constructor-depth entry.
     calibrateMachineryAllowance();
     reanchorStackGuard();
+    pinSmallArenas();
 }
 
 QQuickJSEngine::~QQuickJSEngine() {
@@ -397,11 +398,45 @@ QQuickJSEngine::~QQuickJSEngine() {
     }
     m_stringAtomCache.clear();
 
+    for (JSValue pin : m_arenaPins) JS_FreeValue(m_ctx, pin);
+    m_arenaPins.clear();
+
     releaseStartupInternals(m_ctx, m_atoms, m_intrinsics);
 
     JS_FreeValue(m_ctx, m_globalObj);
     JS_FreeContext(m_ctx);
     JS_FreeRuntime(m_rt);
+}
+
+// quickjs-ng frees a 4 KiB arena as soon as its last block is freed, so a
+// short-lived block that is the only live one of its size class costs an
+// arena creation and free on every use. That is an engine property, but its
+// trigger is the host's live set: the StringList JS -> C++ conversion ran
+// 35% slower with one unrelated object registered. One immortal string per
+// block class keeps every small arena resident. The classes mirror
+// arena_block_sizes (quickjs.c): 40..512 bytes; a vendor change only alters
+// which classes get pinned, never correctness. The price is one arena per
+// class, about 120 KiB.
+void QQuickJSEngine::pinSmallArenas() {
+    static const int classes[] = {
+        40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128,
+        144, 160, 176, 192, 208, 224, 240, 256,
+        288, 320, 352, 384, 416, 448, 480, 512,
+    };
+    m_arenaPins.reserve(sizeof(classes) / sizeof(classes[0]));
+    for (int blockClass : classes) {
+        // A wide string of n chars requests sizeof(JSString) + 2n bytes; the
+        // block header adds 8, so n = (class - 32) / 2 fills the class.
+        const int n = (blockClass - 32) / 2;
+        QByteArray utf8("\xC4\x80");   // U+0100 forces the wide representation
+        utf8 += QByteArray(n - 1, 'x');
+        JSValue pin = JS_NewStringLen(m_ctx, utf8.constData(), static_cast<size_t>(utf8.size()));
+        if (JS_IsException(pin)) {
+            clearPendingException(m_ctx);
+            break;
+        }
+        m_arenaPins.push_back(pin);
+    }
 }
 
 void QQuickJSEngine::setInterrupted(bool interrupted) { m_interrupted.store(interrupted); }

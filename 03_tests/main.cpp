@@ -1612,6 +1612,28 @@ static void runAllTests(const bool runDangerous) {
                     QStringLiteral("ok64=%1 error: %2").arg(ok64).arg(err.toString()));
     }
 
+    // Arena pins (r21): one immortal string per small engine block class keeps
+    // short-lived engine temporaries from churning arenas (the StringList
+    // JS -> C++ row was 35% slower without them). Pinned: invisible to
+    // scripts, and narrow-string conversions stay exact across collections.
+    {
+        QQuickJSEngine qEng;
+        const QQuickJSValue leaked = qEng.evaluate(QStringLiteral(
+            "Object.getOwnPropertyNames(globalThis).filter(n => n.charCodeAt(0) === 0x100).length"));
+        const QStringList expected{QStringLiteral("ivan"), QString(16, u'x'),
+                                   QString::fromUtf8("a\0b", 3), QStringLiteral("\u041f\u0440")};
+        bool exact = true;
+        for (int i = 0; i < 2000; ++i) {
+            const QString got = qEng.evaluate(QStringLiteral("['ivan', 'x'.repeat(16), 'a\\0b', '\\u041f\\u0440'][%1]").arg(i % 4))
+                                    .toVariant().toString();
+            exact = exact && got == expected.at(i % 4);
+            if (i % 500 == 0) qEng.collectGarbage();
+        }
+        TEST_RESULT("Arena pins: invisible to scripts, narrow-string conversions exact across collections",
+                    leaked.toInt() == 0 && exact,
+                    QStringLiteral("leaked=%1 exact=%2").arg(leaked.toInt()).arg(exact));
+    }
+
     // Conversion fast paths: exotic JS objects are refused; exact types for
     // plain objects, Date, numerics, QStringList, QObject* and containers
     {

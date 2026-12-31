@@ -201,6 +201,13 @@ public:
     // into a QStringList parameter, so the measured work is the typed
     // argument conversion rather than the QVariant bridge.
     Q_INVOKABLE void sinkStringList(QStringList l) { Q_UNUSED(l); }
+    // Typed container sinks (r21): QJSEngine hands a JS object or array to a
+    // QVariant-typed parameter as QVariant(QJSValue) - a wrap, not a
+    // conversion (qtdeclarative fe6d4eb). The "consume" rows force both
+    // engines to build the real container; the "(wrap)" rows stay
+    // informational, like the StringList C++ -> JS pair.
+    Q_INVOKABLE void sinkVariantMap(QVariantMap m) { Q_UNUSED(m); }
+    Q_INVOKABLE void sinkVariantList(QVariantList l) { Q_UNUSED(l); }
     Q_INVOKABLE QVariant getVariantString() const { return m_variantString; }
     Q_INVOKABLE QVariant getVariantMap() const { return m_variantMap; }
     Q_INVOKABLE QVariant getVariantList() const { return m_variantList; }
@@ -801,6 +808,14 @@ static QVector<BenchCase> buildCases(TestObject& obj)
             e.evaluate(QStringLiteral("function f(){ let s=0; for(let i=0;i<%1;i++){ s+=obj.add(i, i+1); } return s; } f();").arg(n));
         }, nullptr, nullptr);
 
+    // A QObject wrapper as a method argument, next to the other JS -> C++
+    // method rows. The wrapper is hoisted, so the row is the JS -> QObject*
+    // conversion alone; Identity (below) creates the same wrapper.
+    add("JS -> C++ method (QObject* arg)", 5, 1000000, false,
+        [](BenchEngine& e, int n) {
+            e.evaluate(QStringLiteral("function f(){ const c = obj.getChild(); const m = obj.sinkObject; let s=0; for(let i=0;i<%1;i++){ s+=m(c); } return s; } f();").arg(n));
+        }, nullptr, nullptr);
+
     add("Wrapper cache (newQObject)", 5, 5000000, false,
         [&obj](BenchEngine& e, int n) {
             for (int i = 0; i < n; ++i) e.wrap(&obj);
@@ -810,14 +825,6 @@ static QVector<BenchCase> buildCases(TestObject& obj)
         [](BenchEngine& e, int n) {
             e.evaluate(QStringLiteral("function f(){ const m = obj.getChild; let r; for(let i=0;i<%1;i++){ r=m(); } return r; } f();").arg(n));
         }, nullptr, nullptr);
-
-    // Mirror of Identity: a QObject wrapper as a method argument. The
-    // wrapper is hoisted, so the row is the JS -> QObject* conversion alone.
-    add("JS -> C++ method (QObject* arg)", 5, 1000000, false,
-        [](BenchEngine& e, int n) {
-            e.evaluate(QStringLiteral("function f(){ const c = obj.getChild(); const m = obj.sinkObject; let s=0; for(let i=0;i<%1;i++){ s+=m(c); } return s; } f();").arg(n));
-        }, nullptr, nullptr);
-
     // ---- Signals ----
     add("Signal emit, no listeners", 2, 5000000, false,
         [&obj](BenchEngine&, int n) {
@@ -861,14 +868,28 @@ static QVector<BenchCase> buildCases(TestObject& obj)
             e.evaluate(QStringLiteral("function f(){ const m = obj.sinkVariant; const a = 'test string'; for(let i=0;i<%1;i++){ m(a); } } f();").arg(n));
         }, gcHook, gcHook);
 
-    add("QVariant: Map JS->C++", 5, 400000, true,
+    // Container rows come in pairs (r21): through a QVariant parameter
+    // QJSEngine wraps the JS value instead of converting it, so that row is
+    // weight-0 information; the "consume" twin passes a typed parameter and
+    // both engines convert.
+    add("QVariant: Map JS->C++ (wrap)", 0, 400000, true,
         [](BenchEngine& e, int n) {
             e.evaluate(QStringLiteral("function f(){ const m = obj.sinkVariant; const a = {userId: 42, userName: 'ivan', active: true, score: 3.5}; for(let i=0;i<%1;i++){ m(a); } } f();").arg(n));
         }, gcHook, gcHook);
 
-    add("QVariant: List JS->C++", 5, 400000, true,
+    add("QVariant: Map JS->C++ consume", 5, 400000, true,
+        [](BenchEngine& e, int n) {
+            e.evaluate(QStringLiteral("function f(){ const m = obj.sinkVariantMap; const a = {userId: 42, userName: 'ivan', active: true, score: 3.5}; for(let i=0;i<%1;i++){ m(a); } } f();").arg(n));
+        }, gcHook, gcHook);
+
+    add("QVariant: List JS->C++ (wrap)", 0, 400000, true,
         [](BenchEngine& e, int n) {
             e.evaluate(QStringLiteral("function f(){ const m = obj.sinkVariant; const a = [1,2,3,4,5,6,7,8]; for(let i=0;i<%1;i++){ m(a); } } f();").arg(n));
+        }, gcHook, gcHook);
+
+    add("QVariant: List JS->C++ consume", 5, 400000, true,
+        [](BenchEngine& e, int n) {
+            e.evaluate(QStringLiteral("function f(){ const m = obj.sinkVariantList; const a = [1,2,3,4,5,6,7,8]; for(let i=0;i<%1;i++){ m(a); } } f();").arg(n));
         }, gcHook, gcHook);
 
     // C++ -> JS (source): a prebuilt member returned as QVariant - the

@@ -37,6 +37,7 @@
 #include <chrono>
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 #include <quickjs.h>
 
@@ -562,6 +563,7 @@ private:
 
     QHash<JSAtom, QString> m_atomNameCache;
     QHash<QString, JSAtom> m_stringAtomCache;
+    std::vector<JSValue> m_arenaPins;
     QHash<QObject*, JSValue> m_qobjectWrapperCache;
     QHash<const QMetaObject*, JSMetaObjectCache*> m_metaObjectCaches;
 
@@ -641,6 +643,7 @@ private:
     // Runs at the end of the constructor, on the fully initialized engine,
     // under a provisional margin-only guard.
     void calibrateMachineryAllowance();
+    void pinSmallArenas();
 
     // ES-module callbacks installed on the runtime; see the definitions in
     // the .cpp (name resolution, file loading and registered-module init).
