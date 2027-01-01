@@ -400,6 +400,7 @@ QQuickJSEngine::~QQuickJSEngine() {
 
     for (JSValue pin : m_arenaPins) JS_FreeValue(m_ctx, pin);
     m_arenaPins.clear();
+    clearStringValueCache();
 
     releaseStartupInternals(m_ctx, m_atoms, m_intrinsics);
 
@@ -436,6 +437,18 @@ void QQuickJSEngine::pinSmallArenas() {
             break;
         }
         m_arenaPins.push_back(pin);
+    }
+}
+
+// Drops the string cache's references to its JS strings. Every entry holds
+// one, so the address it is keyed by cannot be reused by another string.
+void QQuickJSEngine::clearStringValueCache() {
+    for (StringValueCacheEntry& entry : m_stringValueCache) {
+        if (entry.key) {
+            JS_FreeValue(m_ctx, JS_MKPTR(JS_TAG_STRING, entry.key));
+            entry.key = nullptr;
+        }
+        entry.str = QString();
     }
 }
 
@@ -669,6 +682,9 @@ QQuickJSValue QQuickJSEngine::catchError() {
 void QQuickJSEngine::collectGarbage() {
     ensureEngineThread();
     if (m_rt) JS_RunGC(m_rt);
+    // An explicit collection is the host asking for memory back: the string
+    // cache keeps JS strings alive that the collection cannot reclaim.
+    clearStringValueCache();
 }
 
 void QQuickJSEngine::setDumpFlags(quint64 flags) {

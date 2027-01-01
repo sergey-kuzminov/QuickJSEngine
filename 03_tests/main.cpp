@@ -1634,6 +1634,61 @@ static void runAllTests(const bool runDangerous) {
                     QStringLiteral("leaked=%1 exact=%2").arg(leaked.toInt()).arg(exact));
     }
 
+    // String value cache (r22): a JS string's QString is reused while the
+    // string lives (strings are immutable). Pinned: a hit hands out the cached
+    // data, content stays exact (Cyrillic, embedded NUL, lone surrogate), long
+    // strings and non-strings bypass the cache, eviction stays exact, and the
+    // cache dies with the engine.
+    {
+        QQuickJSEngine qEng;
+        const QQuickJSValue arr = qEng.evaluate(QStringLiteral(
+            "['\\u041f\\u0440\\u0438\\u0432\\u0435\\u0442', 'a\\0b', '\\ud800', 'x'.repeat(10)]"));
+        const QQuickJSValue s0 = arr.property(quint32(0));
+        const QString r0a = s0.toString();
+        const QString r0b = s0.toString();
+        TEST_RESULT("String cache: repeated conversion reuses the cached QString",
+                    r0a == QStringLiteral("\u041f\u0440\u0438\u0432\u0435\u0442") && r0a == r0b && r0a.constData() == r0b.constData(),
+                    QStringLiteral("r0=%1 same data=%2").arg(r0a).arg(r0a.constData() == r0b.constData()));
+
+        const QString nul = arr.property(quint32(1)).toString();
+        const QString lone = arr.property(quint32(2)).toString();
+        const QString ten = arr.property(quint32(3)).toString();
+        TEST_RESULT("String cache: content stays exact on hits",
+                    nul == QString::fromUtf8("a\0b", 3) && lone.size() == 1 && lone.at(0).unicode() == 0xD800 && ten == QString(10, u'x'),
+                    QStringLiteral("nul=%1 lone=%2 ten=%3").arg(nul.size()).arg(lone.size()).arg(ten.size()));
+
+        const QQuickJSValue big = qEng.evaluate(QStringLiteral("'y'.repeat(300)"));
+        const QString b1 = big.toString();
+        const QString b2 = big.toString();
+        TEST_RESULT("String cache: strings longer than the limit are not cached",
+                    b1.size() == 300 && b1 == b2 && b1.constData() != b2.constData(),
+                    QStringLiteral("size=%1 same data=%2").arg(b1.size()).arg(b1.constData() == b2.constData()));
+
+        qEng.evaluate(QStringLiteral("globalThis.__toStringCalls = 0; globalThis.__counter = { toString() { __toStringCalls++; return 'v' + __toStringCalls; } }; 1;"));
+        const QQuickJSValue counter = qEng.evaluate(QStringLiteral("__counter"));
+        const QString v1 = counter.toString();
+        const QString v2 = counter.toString();
+        const int calls = qEng.evaluate(QStringLiteral("__toStringCalls")).toInt();
+        TEST_RESULT("String cache: objects still go through toString on every call",
+                    v1 == QStringLiteral("v1") && v2 == QStringLiteral("v2") && calls == 2,
+                    QStringLiteral("v1=%1 v2=%2 calls=%3").arg(v1, v2).arg(calls));
+
+        const QQuickJSValue many = qEng.evaluate(QStringLiteral("Array.from({length: 2000}, (_, i) => 's' + i)"));
+        bool exact = true;
+        for (int i = 0; i < 2000; ++i) exact = exact && many.property(quint32(i)).toString() == QStringLiteral("s%1").arg(i);
+        exact = exact && many.property(quint32(0)).toString() == QStringLiteral("s0") && many.property(quint32(1999)).toString() == QStringLiteral("s1999");
+        TEST_RESULT("String cache: eviction keeps every conversion exact", exact, QStringLiteral("exact=%1").arg(exact));
+    }
+    {
+        QQuickJSEngine a, b;
+        const QString fromA = a.evaluate(QStringLiteral("'from ' + 'A'")).toString();
+        const QString fromB = b.evaluate(QStringLiteral("'from ' + 'B'")).toString();
+        a.collectGarbage();
+        TEST_RESULT("String cache: two engines keep separate caches",
+                    fromA == QStringLiteral("from A") && fromB == QStringLiteral("from B") && a.evaluate(QStringLiteral("'from ' + 'A'")).toString() == fromA,
+                    QStringLiteral("a=%1 b=%2").arg(fromA, fromB));
+    }
+
     // Conversion fast paths: exotic JS objects are refused; exact types for
     // plain objects, Date, numerics, QStringList, QObject* and containers
     {
@@ -2576,9 +2631,9 @@ static void runAllTests(const bool runDangerous) {
         TEST_RESULT("API: deleteProperty", obj.deleteProperty("a") && !obj.hasProperty("a"), "deleteProperty failed");
 
         QQuickJSValue arr = qEng.evaluate("[10, 20, 30]");
-        TEST_RESULT("API: property(int)", arr.property(1).toInt() == 20, "Array index property failed");
+        TEST_RESULT("API: property(int)", arr.property(quint32(1)).toInt() == 20, "Array index property failed");
         arr.setProperty(1, 99);
-        TEST_RESULT("API: setProperty(int)", arr.property(1).toInt() == 99, "Array index set failed");
+        TEST_RESULT("API: setProperty(int)", arr.property(quint32(1)).toInt() == 99, "Array index set failed");
 
         QQuickJSValue ctor = qEng.evaluate("function MyClass(v) { this.val = v; } MyClass");
         QQuickJSValue inst = ctor.construct({QVariant(42)});

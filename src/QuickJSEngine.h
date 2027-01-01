@@ -33,6 +33,7 @@
 #include <QStringList>
 #include <QThread>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <limits>
@@ -62,6 +63,10 @@ constexpr int MetaCallArgsLimit = 11;
 constexpr int DefaultEvalCacheLimit = 8;
 constexpr int MaxVariantConversionDepth = 64;
 constexpr int AtomNameCacheLimit = 1024;
+// Identity cache for JS strings converted to QString: entries, and the longest
+// string (in UTF-16 units) that is cached.
+constexpr int StringValueCacheSize = 1024;
+constexpr int StringValueCacheMaxLength = 256;
 // Default JS recursion budget of the stack guard, in bytes (see
 // QQuickJSEngine::setMaxStackSize and reanchorStackGuard()).
 constexpr size_t DefaultStackBudget = 512 * 1024;
@@ -413,6 +418,8 @@ public:
      * the deepest stack the engine will ever execute on.
      */
     void setMaxStackSize(size_t size);
+    // Full collection; also drops the cache of converted JS strings (see
+    // jsToQString()), which keeps its strings alive.
     void collectGarbage();
     void setAutoProcessPromises(bool enabled);
 
@@ -564,6 +571,8 @@ private:
     QHash<JSAtom, QString> m_atomNameCache;
     QHash<QString, JSAtom> m_stringAtomCache;
     std::vector<JSValue> m_arenaPins;
+    struct StringValueCacheEntry { void* key = nullptr; QString str; };
+    std::array<StringValueCacheEntry, StringValueCacheSize> m_stringValueCache;
     QHash<QObject*, JSValue> m_qobjectWrapperCache;
     QHash<const QMetaObject*, JSMetaObjectCache*> m_metaObjectCaches;
 
@@ -644,6 +653,7 @@ private:
     // under a provisional margin-only guard.
     void calibrateMachineryAllowance();
     void pinSmallArenas();
+    void clearStringValueCache();
 
     // ES-module callbacks installed on the runtime; see the definitions in
     // the .cpp (name resolution, file loading and registered-module init).

@@ -14,7 +14,8 @@
 
 #include <QRegularExpression>
 
-QString QuickJSConvert::jsToQString(JSContext* ctx, JSValueConst val) {
+namespace {
+QString jsToQStringUncached(JSContext* ctx, JSValueConst val) {
     size_t len;
     const uint16_t* s = JS_ToCStringLenUTF16(ctx, &len, val);
     if (s) {
@@ -24,6 +25,33 @@ QString QuickJSConvert::jsToQString(JSContext* ctx, JSValueConst val) {
     }
     clearPendingException(ctx);
     return QString();
+}
+} // namespace
+
+// A JS string is immutable, so its QString can be reused while the string
+// lives. The cache is keyed by the string's address and holds a reference to
+// it, so the address cannot be reused by a different string. Only real
+// strings take this path: any other value still goes through ToString, whose
+// side effects and exceptions must happen on every call. Engines created
+// without the wrapper (bare runtimes) have no opaque pointer and no cache.
+QString QuickJSConvert::jsToQString(JSContext* ctx, JSValueConst val) {
+    if (JS_IsString(val)) {
+        auto* engine = static_cast<QQuickJSEngine*>(JS_GetRuntimeOpaque(JS_GetRuntime(ctx)));
+        if (engine) {
+            void* key = JS_VALUE_GET_PTR(val);
+            QQuickJSEngine::StringValueCacheEntry& entry = engine->m_stringValueCache[(reinterpret_cast<quintptr>(key) >> 4) & (StringValueCacheSize - 1)];
+            if (entry.key == key) return entry.str;
+            QString str = jsToQStringUncached(ctx, val);
+            if (str.size() <= StringValueCacheMaxLength) {
+                if (entry.key) JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, entry.key));
+                JS_DupValue(ctx, val);
+                entry.key = key;
+                entry.str = str;
+            }
+            return str;
+        }
+    }
+    return jsToQStringUncached(ctx, val);
 }
 
 int QuickJSConvert::parseLineNumberFromStack(const QString& stack) {
